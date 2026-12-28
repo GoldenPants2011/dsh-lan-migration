@@ -1,0 +1,3 @@
+- insert:
+    - id: lan-migration
+      name: 'dsh-lan-migration'

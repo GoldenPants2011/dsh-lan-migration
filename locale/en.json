@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LAN migration",
+    "description": "Experimental LAN migration for DSH with a dedicated operation panel: open it from the sidebar LAN migration icon or Plugins → LAN migration. It inventories registered workspaces (including non-Git folders) without reading file contents, pairs devices with a one-time code, and lets the target user approve a plan, explicit target paths, and optional migration of conversation history. Only after the source user clicks Start migration does it freeze a source snapshot, upload encrypted resumable chunks, and restore regular files, nested Git repositories, and opt-in sessions with new session IDs, mapped cwd paths, preserved parent links, and content-addressed attachments. Conflicts are rejected; apply failures roll back. Profiles, credentials, settings, and toolchains are not migrated. Listening is off until you start it. The agent tool can only read status, inventory metadata, plans, and transfer progress; it cannot approve, start, or cancel."
+  }
+}
