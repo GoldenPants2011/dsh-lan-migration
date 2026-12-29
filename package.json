@@ -1,6 +1,6 @@
 {
   "name": "dsh-lan-migration",
-  "version": "0.8.0",
+  "version": "0.9.1",
   "private": true,
   "description": "Experimental LAN migration with a dedicated sidebar operation panel: workspace files plus optional DSH conversation history with new session/workspace/path mappings and content-addressed attachments, authenticated pairing, user-approved path mappings, frozen snapshots, resumable encrypted transfer, verified target restore with backup and rollback, and baseline-incremental return sync of remote work into the original workspace with deliverable path remapping and safe original-session append or branching.",
   "type": "module",
@@ -33,7 +33,7 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": "^0.4.0-rc.1"
+    "dsh": "^0.4.1-alpha.1"
   },
   "dsh": {
     "bundle": {

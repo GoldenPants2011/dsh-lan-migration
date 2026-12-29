@@ -168,6 +168,17 @@ test('Client plugin registers the localized Plugins tab, dedicated main panel, s
   assert.match(zh['sessionNotice.body'], /从原终端迁移并恢复到新环境/)
   assert.match(zh['sessionNotice.body'], /缓存命中率会发生变化/)
   assert.match(en['sessionNotice.body'], /cache hit rates can change/i)
+  // 0.9.0: per-job timing and throughput metrics are rendered in job cards.
+  assert.match(source, /function formatDuration\(/)
+  assert.match(source, /function formatRate\(/)
+  assert.match(source, /dsh-lanm-metrics/)
+  assert.match(source, /t\('jobs\.metrics\.outgoing'/)
+  assert.match(source, /t\('jobs\.metrics\.uploadStats'/)
+  assert.match(source, /t\('jobs\.metrics\.incoming'/)
+  assert.match(source, /t\('jobs\.metrics\.target'/)
+  assert.match(zh['jobs.metrics.outgoing'], /快照/)
+  assert.match(zh['jobs.metrics.uploadStats'], /上传速度/)
+  assert.match(en['jobs.metrics.uploadStats'], /Upload/)
   const flowKeys = [
     'guide.title', 'guide.step1', 'guide.step2', 'guide.step3', 'guide.step4',
     'flow.roleLabel', 'flow.sender', 'flow.receiver', 'flow.senderDesc', 'flow.receiverDesc',
@@ -211,7 +222,7 @@ test('metadata locales, icon, manifest, and docs meet the bundle display checkli
   assert.equal(manifest.name, 'dsh-lan-migration')
   assert.equal(manifest.type, 'module')
   assert.equal(manifest.private, true)
-  assert.equal(manifest.engines.dsh, '^0.4.0-rc.1')
+  assert.equal(manifest.engines.dsh, '^0.4.1-alpha.1')
   assert.equal(manifest.exports['.'], './index.js')
   assert.equal(manifest.exports['./client'], './client.js')
   assert.equal(manifest.exports['./locale/*.json'], './locale/*.json')

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  BINARY_SEAL_OVERHEAD,
   ProtocolError,
   authenticate,
   broadcastAddress,
@@ -16,9 +17,11 @@ import {
   hashJson,
   isPrivateIPv4,
   normalizePairingCode,
+  openBytes,
   openJson,
   pairTranscript,
   pairingProof,
+  sealBytes,
   sealJson,
   verifyAuthentication,
   verifyPairingProof,
@@ -101,6 +104,24 @@ test('AES-256-GCM binds AAD and rejects tampering or wrong keys', () => {
   assert.ok(largeSealed.length > 4 * 1024 * 1024)
   assert.throws(() => openJson(largeKey, largeSealed, aad), error => error.code === 'invalid_sealed')
   assert.deepEqual(openJson(largeKey, largeSealed, aad, 8 * 1024 * 1024), largePayload)
+})
+
+test('binary AES-256-GCM chunks keep the wire size fixed and reject tampering', () => {
+  const key = Buffer.alloc(32, 7)
+  const other = Buffer.alloc(32, 8)
+  const plain = Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 251))
+  const aad = 'dsh-lan-migration/v1/transfer-chunk|pair|job|blob|0|' + 'a'.repeat(64)
+  const sealed = sealBytes(key, plain, aad)
+  assert.equal(sealed.length, plain.length + BINARY_SEAL_OVERHEAD)
+  assert.ok(sealed.length < 4200, 'binary envelope does not double-encode the payload')
+  assert.deepEqual(openBytes(key, sealed, aad), plain)
+  assert.throws(() => openBytes(other, sealed, aad), error => error.code === 'decrypt_failed')
+  assert.throws(() => openBytes(key, sealed, `${aad}x`), error => error.code === 'decrypt_failed')
+  const tampered = Buffer.from(sealed)
+  tampered[tampered.length - 1] ^= 1
+  assert.throws(() => openBytes(key, tampered, aad), error => error.code === 'decrypt_failed')
+  assert.throws(() => openBytes(key, sealed.subarray(0, 10), aad), error => error.code === 'invalid_sealed')
+  assert.throws(() => sealBytes(key, 'not-buffer', aad), error => error.code === 'invalid_plaintext')
 })
 
 test('wrapper authentication is direction/purpose separated and constant-time checked', () => {

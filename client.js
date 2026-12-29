@@ -245,6 +245,11 @@ window.__ModuleLoader__.load({
       'jobs.sessionMapping': 'Session ID remapping ({count})',
       'jobs.sessionMappingMore': '… {count} more mappings are stored in session-mapping.json on the target.',
       'jobs.cancelDuringVerify': 'The target is verifying or restoring; this phase cannot be interrupted from the source.',
+      'jobs.metrics.outgoing': 'Snapshot {snapshot} · Upload {upload} · Target {target}',
+      'jobs.metrics.uploadStats': 'Upload {speed} · {chunks} chunks · avg {avg}/chunk · retries {failed}',
+      'jobs.metrics.target': 'Target: verify {verify} · materialize {materialize} · apply {apply}',
+      'jobs.metrics.incoming': 'Receive {receive} · Verify {verify} · Materialize {materialize} · Apply {apply}',
+      'jobs.metrics.receiveStats': 'Receive {speed} · {chunks} chunks · avg {avg}/chunk',
       'jobStatus.queued': 'Queued',
       'jobStatus.freezing': 'Freezing source',
       'jobStatus.snapshotting': 'Snapshotting',
@@ -573,6 +578,11 @@ window.__ModuleLoader__.load({
       'jobs.sessionMapping': '会话 ID 新映射（{count}）',
       'jobs.sessionMappingMore': '……其余 {count} 条映射保存在目标端 session-mapping.json。',
       'jobs.cancelDuringVerify': '目标端正在校验或恢复，此阶段无法从发起端中断。',
+      'jobs.metrics.outgoing': '快照 {snapshot} · 上传 {upload} · 目标处理 {target}',
+      'jobs.metrics.uploadStats': '上传速度 {speed} · 分块 {chunks} · 平均 {avg}/块 · 重试 {failed}',
+      'jobs.metrics.target': '目标端：校验 {verify} · 物化 {materialize} · 应用 {apply}',
+      'jobs.metrics.incoming': '接收 {receive} · 校验 {verify} · 物化 {materialize} · 应用 {apply}',
+      'jobs.metrics.receiveStats': '接收速度 {speed} · 分块 {chunks} · 平均 {avg}/块',
       'jobStatus.queued': '排队中',
       'jobStatus.freezing': '正在冻结源端',
       'jobStatus.snapshotting': '正在生成快照',
@@ -1277,6 +1287,19 @@ window.__ModuleLoader__.load({
           let unit = 0
           while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++ }
           return `${formatNumber(value, unit === 0 ? 0 : value < 10 ? 2 : 1)} ${units[unit]}`
+        }
+        function formatDuration(ms) {
+          const value = Number(ms)
+          if (ms === null || ms === undefined || !Number.isFinite(value) || value < 0) return '—'
+          if (value < 1000) return `${formatNumber(value, value < 10 ? 1 : 0)} ms`
+          const seconds = value / 1000
+          if (seconds < 60) return `${formatNumber(seconds, seconds < 10 ? 2 : 1)} s`
+          return `${Math.floor(seconds / 60)} min ${formatNumber(seconds % 60, 0)} s`
+        }
+        function formatRate(mibps) {
+          const value = Number(mibps)
+          if (mibps === null || mibps === undefined || !Number.isFinite(value) || value < 0) return '—'
+          return `${formatNumber(value, value < 10 ? 2 : 1)} MiB/s`
         }
         function formatDateTime(isoValue) {
           const date = new Date(isoValue)
@@ -2426,6 +2449,7 @@ window.__ModuleLoader__.load({
                   const totals = job.totals || {}
                   const percent = progressPercent(progress, totals)
                   const result = job.result || null
+                  const metrics = job.metrics || null
                   const statusLabelKey = `jobStatus.${job.status}`
                   const statusLabelRaw = t(statusLabelKey)
                   const statusLabel = statusLabelRaw === statusLabelKey ? job.status : statusLabelRaw
@@ -2446,6 +2470,56 @@ window.__ModuleLoader__.load({
                   else progressText = t('jobs.waitingBytes')
                   const canCancel = job.direction === 'outgoing' && ['queued', 'freezing', 'snapshotting', 'uploading'].includes(job.status)
                   const canRetry = job.direction === 'outgoing' && job.resumable === true && ['failed', 'cancelled'].includes(job.status)
+                  const metricRows = []
+                  if (metrics && typeof metrics === 'object') {
+                    const phases = metrics.phases || {}
+                    const numeric = value => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+                    if (job.direction === 'outgoing') {
+                      const upload = metrics.upload || {}
+                      const targetMetrics = metrics.target || result?.metrics || null
+                      const targetPhases = targetMetrics?.phases || {}
+                      const targetParts = ['verifyMs', 'materializeMs', 'applyMs']
+                        .map(key => numeric(targetPhases[key]))
+                        .filter(value => value !== null)
+                      const targetMs = targetParts.length > 0 ? targetParts.reduce((sum, value) => sum + value, 0) : null
+                      metricRows.push(h('div', { key: 'timing', className: 'dsh-lanm-hint dsh-lanm-mono dsh-lanm-metric' },
+                        t('jobs.metrics.outgoing', {
+                          snapshot: formatDuration(phases.snapshotMs),
+                          upload: formatDuration(phases.uploadMs),
+                          target: formatDuration(targetMs),
+                        })))
+                      metricRows.push(h('div', { key: 'stats', className: 'dsh-lanm-hint dsh-lanm-mono dsh-lanm-metric' },
+                        t('jobs.metrics.uploadStats', {
+                          speed: formatRate(upload.throughputMiBps),
+                          chunks: formatNumber(upload.chunks || 0),
+                          avg: formatDuration(upload.avgChunkMs),
+                          failed: formatNumber(upload.failedChunks || 0),
+                        })))
+                      if (targetMetrics) {
+                        metricRows.push(h('div', { key: 'target', className: 'dsh-lanm-hint dsh-lanm-mono dsh-lanm-metric' },
+                          t('jobs.metrics.target', {
+                            verify: formatDuration(targetPhases.verifyMs),
+                            materialize: formatDuration(targetPhases.materializeMs),
+                            apply: formatDuration(targetPhases.applyMs),
+                          })))
+                      }
+                    } else {
+                      const receive = metrics.receive || {}
+                      metricRows.push(h('div', { key: 'timing', className: 'dsh-lanm-hint dsh-lanm-mono dsh-lanm-metric' },
+                        t('jobs.metrics.incoming', {
+                          receive: formatDuration(phases.receivingMs),
+                          verify: formatDuration(phases.verifyMs),
+                          materialize: formatDuration(phases.materializeMs),
+                          apply: formatDuration(phases.applyMs),
+                        })))
+                      metricRows.push(h('div', { key: 'stats', className: 'dsh-lanm-hint dsh-lanm-mono dsh-lanm-metric' },
+                        t('jobs.metrics.receiveStats', {
+                          speed: formatRate(receive.throughputMiBps),
+                          chunks: formatNumber(receive.chunks || 0),
+                          avg: formatDuration(receive.avgChunkMs),
+                        })))
+                    }
+                  }
                   return h('div', { key: job.jobId, className: 'dsh-lanm-card dsh-lanm-job' },
                     h('div', { className: 'dsh-lanm-job-head' },
                       h('div', { className: 'dsh-lanm-request-source' },
@@ -2471,6 +2545,7 @@ window.__ModuleLoader__.load({
                           ? h('span', null, t('jobs.blobs', { done: formatNumber(progress.blobsDone || 0), total: formatNumber(progress.blobsTotal) }))
                           : null)),
                     progress.current ? h('div', { className: 'dsh-lanm-hint dsh-lanm-mono' }, progress.current) : null,
+                    metricRows.length > 0 ? h('div', { className: 'dsh-lanm-metrics' }, metricRows) : null,
                     job.direction === 'outgoing' && job.status === 'verifying'
                       ? h('div', { className: 'dsh-lanm-hint' }, t('jobs.cancelDuringVerify')) : null,
                     result ? h('div', {

@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { MigrationService } from '../lib/service.js'
 import { QuiesceController } from '../lib/quiesce.js'
 import { postJson } from '../lib/transport.js'
-import { normalizePairingCode, sealJson } from '../lib/protocol.js'
+import { normalizePairingCode, sealBytes, sealJson, sha256Hex } from '../lib/protocol.js'
 
 const execFileAsync = promisify(execFile)
 async function git(cwd, ...args) {
@@ -222,6 +222,23 @@ test('Phase 1 end-to-end: user-approved mapped migration resumes after upload fa
   assert.equal(badChunk.body.error.code, 'invalid_transfer_chunk')
   assert.deepEqual(target.transfers.get(jobId).progressMap, progressBeforeBadChunk)
 
+  // The binary chunk path authenticates AAD and still checks the declared SHA-256.
+  const binaryPlain = Buffer.from('evil bytes')
+  const wrongSha = sha256Hex(Buffer.from('other bytes'))
+  const binaryAad = `dsh-lan-migration/v1/transfer-chunk|${pairingId}|${jobId}|${firstBlob.id}|0|${wrongSha}`
+  const badBinary = sealBytes(pair.keys.c2s, binaryPlain, binaryAad)
+  const badBinaryResponse = await postJson({
+    address: '127.0.0.1', port: targetPort, path: '/v1/transfers/chunk', timeoutMs: 4000,
+    headers: {
+      'x-dsh-pairing-id': pairingId, 'x-dsh-migration-id': jobId, 'x-dsh-blob-id': firstBlob.id,
+      'x-dsh-offset': '0', 'x-dsh-protocol': '1', 'x-dsh-chunk-sha256': wrongSha,
+    },
+    body: badBinary,
+  })
+  assert.equal(badBinaryResponse.status, 400)
+  assert.equal(badBinaryResponse.body.error.code, 'invalid_transfer_chunk')
+  assert.deepEqual(target.transfers.get(jobId).progressMap, progressBeforeBadChunk)
+
   // Retry resumes from the target's received offsets rather than restarting every chunk.
   const targetManifest = target.transfers.get(jobId).manifest
   const totalChunks = targetManifest.blobs.reduce((sum, blob) => sum + Math.ceil(blob.size / 256), 0)
@@ -248,6 +265,26 @@ test('Phase 1 end-to-end: user-approved mapped migration resumes after upload fa
   assert.equal(await readFile(join(completed.result.backupDir, 'files', 'ws-000', 'README.md'), 'utf8'), 'target old content\n')
   const targetFinal = target.getUiState().transfers.find(job => job.jobId === jobId)
   assert.equal(targetFinal.status, 'done')
+  const metrics = completed.metrics
+  assert.ok(metrics, 'sender job exposes metrics')
+  assert.equal(metrics.chunkBytes, 256)
+  assert.equal(metrics.upload.failedChunks, 1)
+  assert.equal(metrics.upload.chunks, totalChunks)
+  assert.equal(metrics.upload.bytes, targetManifest.totals.bytes)
+  assert.ok(metrics.upload.resumedBytes > 0)
+  assert.ok(Number.isFinite(metrics.phases.snapshotMs) && metrics.phases.snapshotMs >= 0)
+  assert.ok(Number.isFinite(metrics.phases.uploadMs) && metrics.phases.uploadMs >= 0)
+  assert.ok(Number.isFinite(metrics.phases.completeMs) && metrics.phases.completeMs >= 0)
+  assert.ok(Number.isFinite(metrics.upload.avgChunkMs) && metrics.upload.avgChunkMs >= 0)
+  assert.ok(Number.isFinite(metrics.totalMs) && metrics.totalMs >= 0)
+  assert.ok(metrics.target, 'sender job receives target metrics')
+  assert.equal(metrics.target.receive.chunks, totalChunks)
+  assert.ok(Number.isFinite(metrics.target.phases.verifyMs) && metrics.target.phases.verifyMs >= 0)
+  assert.ok(Number.isFinite(metrics.target.phases.materializeMs) && metrics.target.phases.materializeMs >= 0)
+  assert.ok(Number.isFinite(metrics.target.phases.applyMs) && metrics.target.phases.applyMs >= 0)
+  assert.equal(targetFinal.metrics.receive.chunks, totalChunks)
+  assert.ok(Number.isFinite(targetFinal.metrics.phases.verifyMs) && targetFinal.metrics.phases.verifyMs >= 0)
+  assert.ok(Number.isFinite(targetFinal.metrics.receive.throughputMiBps) && targetFinal.metrics.receive.throughputMiBps >= 0)
   assert.equal(target.getUiState().incomingRequests.find(request => request.requestId === requestId).transferId, jobId)
   const statusForAgent = await sender.readOnlyForAgent('status')
   assert.equal(statusForAgent.counts.transfersDone >= 1, true)

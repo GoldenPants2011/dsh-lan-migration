@@ -21,6 +21,11 @@ import { cp, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 export const name = 'dsh-lan-migration'
+// Wait for DSH's core services before capturing them in the quiesce
+// controller or registering the agent tool. Cordis only returns a service
+// from ctx.get()/ctx.tools after its provider fiber is ready; these
+// dependencies also keep the registration alive across a service reload.
+export const inject = ['tools', 'agents', 'sessions', 'sessionPersistence']
 
 const SERVICE_KEY = 'lanMigration'
 const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods'
@@ -128,10 +133,10 @@ export function apply(ctx) {
     get environments() { return ctx.get('workspaceRegistry')?.environments },
   }
   const quiesce = new QuiesceController({
-    tools: ctx.get('tools'),
-    agents: ctx.get('agents'),
-    sessions: ctx.get('sessions'),
-    sessionPersistence: ctx.get('sessionPersistence'),
+    tools: ctx.tools,
+    agents: ctx.agents,
+    sessions: ctx.sessions,
+    sessionPersistence: ctx.sessionPersistence,
   })
   const sessionBridge = {
     get home() {
@@ -311,8 +316,12 @@ export function apply(ctx) {
   // live Session Store, so DSH's cold list has no projection rows for them and
   // connected clients receive no session-added event. Warm them in the
   // background (existing cache rows are left untouched).
-  void backfillSessionProjections(ctx, { logger: ctx.logger }).catch(error => {
-    ctx.logger?.warn?.('[dsh-lan-migration] session projection backfill failed:', error?.message ?? String(error))
+  // Projection-cache providers may become ready after the core services
+  // above. Run the bounded backfill only once its optional dependencies exist.
+  ctx.inject(['sessionData', 'sessionProjectionCache', 'sessionPersistence', 'sessions'], scope => {
+    void backfillSessionProjections(scope, { logger: ctx.logger }).catch(error => {
+      ctx.logger?.warn?.('[dsh-lan-migration] session projection backfill failed:', error?.message ?? String(error))
+    })
   })
   ctx.effect(() => () => {
     service.close().catch(() => {})
@@ -324,8 +333,7 @@ export function apply(ctx) {
 
   // Read-only model tool. Approval, rejection, pairing and listening are NOT
   // callable here or from any other agent-facing entry point.
-  const tools = ctx.get('tools')
-  if (tools) ctx.effect(() => tools.register({
+  ctx.effect(() => ctx.tools.register({
     name: 'lan_migration',
     description: [
       '只读查看 DSH 局域网迁移插件的状态，不能批准、启动、取消或操作任何迁移权限。',
@@ -349,6 +357,9 @@ export function apply(ctx) {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     timeoutMs: 300000,
+    // Reads this Host's own migration state, independent of any execution
+    // host selected by the Session.
+    host: 'independent',
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const action = args && typeof args.action === 'string' ? args.action : 'status'
