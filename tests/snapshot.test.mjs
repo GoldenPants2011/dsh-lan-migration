@@ -7,7 +7,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, stat, copyFile, chmod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { scanWorkspaces, buildPlanFromInventory } from '../lib/inventory.js'
-import { createSnapshot, sanitizeRemoteUrl } from '../lib/snapshot.js'
+import { createSnapshot, fingerprintGitRepository, sanitizeRemoteUrl } from '../lib/snapshot.js'
 import { verifyStagingBlobs, materializeTree, applyToTargets } from '../lib/restore.js'
 import { hashJson } from '../lib/protocol.js'
 
@@ -73,7 +73,7 @@ test('snapshot captures regular files, optional _work, and Git bundle/patch/untr
   await git(repo, 'config', 'user.email', 'lan-test@example.invalid')
   await git(repo, 'config', 'core.autocrlf', 'false')
   await put(repo, 'tracked.txt', 'base\n')
-  await put(repo, '.gitignore', 'build/\n')
+  await put(repo, '.gitignore', 'build/\n.env.local\n')
   await put(repo, 'src/base.txt', 'committed\n')
   await git(repo, 'add', '.')
   await git(repo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial')
@@ -86,6 +86,7 @@ test('snapshot captures regular files, optional _work, and Git bundle/patch/untr
   await git(repo, 'add', 'staged.txt')
   await put(repo, 'notes/untracked.txt', 'untracked payload\n')
   await put(repo, 'build/output.bin', 'IGNORED BUILD OUTPUT')
+  await put(repo, 'build/empty.lock', Buffer.alloc(0))
   await put(repo, '.env.local', 'SECRET_FROM_UNTRACKED=do-not-copy')
 
   const plan = await planFor(source, 'ws-demo')
@@ -126,6 +127,7 @@ test('snapshot captures regular files, optional _work, and Git bundle/patch/untr
   assert.ok(gitRepo.bundleBlobId)
   assert.ok(gitRepo.patchBlobId)
   assert.deepEqual(gitRepo.untrackedFiles.map(file => file.path), ['notes/untracked.txt'])
+  assert.deepEqual(gitRepo.ignoredFiles.map(file => file.path), ['build/empty.lock', 'build/output.bin'])
   assert.equal(gitRepo.redactedRemoteCount, 1)
   assert.equal(gitRepo.remotes[0].name, 'origin')
   assert.equal(gitRepo.remotes[0].url, 'https://example.com/demo.git')
@@ -135,6 +137,7 @@ test('snapshot captures regular files, optional _work, and Git bundle/patch/untr
   assert.equal(manifest.totals.gitRepositories, 1)
   assert.equal(manifest.totals.regularFiles, 4)
   assert.equal(manifest.totals.untrackedFiles, 1)
+  assert.equal(manifest.totals.ignoredFiles, 2)
   for (const blob of manifest.blobs) {
     const info = await stat(join(snapshot.blobsDir, blob.id))
     assert.equal(info.size, blob.size)
@@ -191,7 +194,8 @@ test('snapshot captures regular files, optional _work, and Git bundle/patch/untr
   assert.equal(await readFile(join(restoredRepo, 'staged.txt'), 'utf8'), 'staged new file\n')
   assert.equal(await readFile(join(restoredRepo, 'notes/untracked.txt'), 'utf8'), 'untracked payload\n')
   assert.equal(await readFile(join(restoredRepo, 'src/base.txt'), 'utf8'), 'committed\n')
-  await assert.rejects(stat(join(restoredRepo, 'build/output.bin')))
+  assert.equal(await readFile(join(restoredRepo, 'build/output.bin'), 'utf8'), 'IGNORED BUILD OUTPUT')
+  assert.equal((await stat(join(restoredRepo, 'build/empty.lock'))).size, 0)
   await assert.rejects(stat(join(restoredRepo, '.env.local')))
   const restoredResult = JSON.parse(await readFile(join(dataDir, 'transfers', 'migration-0001', 'restore-result.json'), 'utf8'))
   assert.equal(restoredResult.status, 'done')
@@ -309,5 +313,62 @@ test('snapshot refuses Git repositories tracking sensitive paths and workspace-r
   await assert.rejects(
     createSnapshot({ plan: sensitivePlan, decision: { ...sensitiveDecision, originalPlanHash: '0'.repeat(64) }, dataDir }),
     error => error.code === 'approval_mismatch',
+  )
+})
+
+test('Git fingerprint covers transferred ignored files but not protected ignored secrets', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-fingerprint-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const repo = join(root, 'repo')
+  await mkdir(repo, { recursive: true })
+  await git(repo, 'init')
+  await git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+  await git(repo, 'config', 'user.name', 'LAN Migration Test')
+  await git(repo, 'config', 'user.email', 'lan-test@example.invalid')
+  await git(repo, 'config', 'core.autocrlf', 'false')
+  await put(repo, '.gitignore', 'build/\n.env.local\nnode_modules/\n')
+  await put(repo, 'tracked.txt', 'tracked\n')
+  await git(repo, 'add', '.gitignore', 'tracked.txt')
+  await git(repo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial')
+  await put(repo, 'build/output.bin', 'generated v1\n')
+  await put(repo, 'node_modules/pkg/index.js', 'dependency v1\n')
+  await put(repo, '.env.local', 'SECRET=v1\n')
+
+  const options = { gitExecutable: 'git', gitLongPathExecutable: 'git' }
+  const initial = await fingerprintGitRepository(repo, options)
+  assert.equal(initial.files, 4, 'tracked files plus ignored build and dependency files are fingerprinted')
+  const legacy = await fingerprintGitRepository(repo, { ...options, legacy: true })
+  assert.equal(legacy.files, 2, 'the legacy upgrade-compatible fingerprint keeps its old file set')
+
+  await put(repo, 'build/output.bin', 'generated v2\n')
+  const changedBuild = await fingerprintGitRepository(repo, options)
+  assert.notEqual(changedBuild.digest, initial.digest, 'a changed ignored build file must be detected')
+  const legacyAfterBuild = await fingerprintGitRepository(repo, { ...options, legacy: true })
+  assert.equal(legacyAfterBuild.digest, legacy.digest, 'an old baseline keeps the old fingerprint semantics during upgrade')
+
+  await put(repo, '.env.local', 'SECRET=v2\n')
+  const changedSecret = await fingerprintGitRepository(repo, options)
+  assert.equal(changedSecret.digest, changedBuild.digest, 'a protected ignored secret is not part of the transfer fingerprint')
+
+  await put(repo, 'node_modules/pkg/index.js', 'dependency v2\n')
+  const changedDependency = await fingerprintGitRepository(repo, options)
+  assert.notEqual(changedDependency.digest, changedBuild.digest, 'a transferred ignored dependency file must be detected')
+})
+
+test('staging verification creates missing zero-byte blobs but still rejects missing data blobs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-empty-blob-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const blobsDir = join(root, 'blobs')
+  await mkdir(blobsDir, { recursive: true })
+  const emptyId = createHash('sha256').update('').digest('hex')
+  assert.deepEqual(
+    await verifyStagingBlobs({ schemaVersion: 1, blobs: [{ id: emptyId, size: 0, sha256: emptyId }] }, blobsDir),
+    { blobs: 1 },
+  )
+  assert.equal((await stat(join(blobsDir, emptyId))).size, 0)
+  const missingId = '1'.repeat(64)
+  await assert.rejects(
+    verifyStagingBlobs({ schemaVersion: 1, blobs: [{ id: missingId, size: 1, sha256: missingId }] }, blobsDir),
+    error => error.code === 'blob_missing',
   )
 })

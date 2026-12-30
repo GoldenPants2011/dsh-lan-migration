@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  alignReusedSurfaceReplacements,
   alignReusedSessionPrefix,
   isTargetLocalEndSeedMarker,
   isTargetLocalSessionEvent,
@@ -10,6 +11,57 @@ import {
   remapSessionSeqOffset,
   sessionEventsReuseDigest,
 } from '../lib/sessions.js'
+
+test('tool result surface replacements adopt reused target path spelling without changing content', () => {
+  const original = {
+    type: 'tool/result',
+    seq: 7,
+    time: 100,
+    data: {
+      turn: 2,
+      step: 3,
+      message: {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call-1' },
+        toolCallId: 'call-1',
+        content: [{ type: 'text', text: 'old tool output' }],
+        isError: false,
+        id: 'tool-result-1',
+      },
+      meta: { path: 'd:\\default-workspace\\src\\a.js', offset: 1, lines: [{ number: 1, text: 'const a = 1' }] },
+    },
+    surfaceOp: 'append',
+  }
+  const replacement = {
+    type: 'tool/result',
+    seq: 10,
+    time: 200,
+    data: {
+      ...structuredClone(original.data),
+      message: {
+        ...structuredClone(original.data.message),
+        content: [{ type: 'text', text: 'new tool output' }],
+      },
+      meta: { ...structuredClone(original.data.meta), path: 'D:\\default-workspace\\src\\a.js' },
+    },
+    surfaceOp: { op: 'replace', startSeq: 7, endSeq: 7 },
+    sourceEventSeqs: [7],
+  }
+  const [aligned] = alignReusedSurfaceReplacements([replacement], [original])
+  assert.equal(aligned.data.meta.path, 'd:\\default-workspace\\src\\a.js')
+  assert.deepEqual(aligned.data.message.content, [{ type: 'text', text: 'new tool output' }])
+  assert.equal(aligned.data.message.id, 'tool-result-1')
+  assert.equal(aligned.surfaceOp.startSeq, 7)
+  assert.equal(replacement.data.meta.path, 'D:\\default-workspace\\src\\a.js', 'the incoming replacement is not mutated')
+
+  const changedOffset = structuredClone(replacement)
+  changedOffset.data.meta.offset = 2
+  assert.deepEqual(
+    alignReusedSurfaceReplacements([changedOffset], [original])[0],
+    changedOffset,
+    'a real non-content difference is still left for DSH to reject',
+  )
+})
 
 test('reuse prefix digest tolerates Windows path case and separators only under path fields', () => {
   const older = [{

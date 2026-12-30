@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { MigrationService } from '../lib/service.js'
 import { QuiesceController } from '../lib/quiesce.js'
+import { fingerprintGitRepository } from '../lib/snapshot.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -693,6 +694,198 @@ test('M1 continuous sync captures and updates nested Git repositories and backs 
     }
   }
   assert.equal(repoBackupFound, true, 'the replaced target Git repository is backed up before a later sync replacement')
+})
+
+test('M1 idle ticks and periodic reconcile skip freeze, snapshot and backups when nothing changed', async t => {
+  const h = await createSyncHarness(t)
+  await seedNestedGitRepo(h)
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  const outgoing = JSON.parse(await readFile(join(h.sourceHome, 'lan-migration', 'sync', 'outgoing.json'), 'utf8'))
+  assert.equal(outgoing.workspaces[0].gitRepositories?.length, 1, 'the source remembers the captured Git probe baseline')
+  assert.match(outgoing.workspaces[0].gitRepositories[0].probeDigest, /^[a-f0-9]{64}$/)
+  await new Promise(resolve => setTimeout(resolve, 200))
+
+  const backupRoot = join(h.targetHome, 'lan-migration', 'backups')
+  const backupsBefore = (await readdir(backupRoot)).sort()
+  let quiesceAcquires = 0
+  const originalAcquire = h.senderQuiesce.acquire.bind(h.senderQuiesce)
+  h.senderQuiesce.acquire = async (...args) => {
+    quiesceAcquires += 1
+    return await originalAcquire(...args)
+  }
+  let snapshots = 0
+  const originalCreateSnapshot = h.sender._createSnapshot.bind(h.sender)
+  h.sender._createSnapshot = async spec => {
+    snapshots += 1
+    return await originalCreateSnapshot(spec)
+  }
+
+  await h.sender.sync.tick()
+  assert.equal(snapshots, 0, 'an idle tick does not serialize an empty session-only snapshot')
+  // A watcher notification may be stale by the time the loop runs; the probe
+  // must clear it without freezing the source or creating another snapshot.
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(quiesceAcquires, 0, 'an unchanged watcher notification does not acquire the tool guard')
+  // Simulate the five-minute reconcile interval that used to force a barrier.
+  h.sender.sync._lastReconcileAt = h.sender.now() - 6 * 60_000
+  await h.sender.sync.tick()
+  assert.equal(quiesceAcquires, 0, 'periodic reconciliation of unchanged sources does not freeze tools')
+  assert.equal(snapshots, 0, 'periodic reconciliation does not create a snapshot when metadata and Git probes match')
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  assert.deepEqual((await readdir(backupRoot)).sort(), backupsBefore, 'no target backup directory is created for an unchanged reconcile')
+  const snapshotDirs = (await readdir(h.sender.snapshotsRoot, { withFileTypes: true }))
+    .filter(entry => entry.isDirectory() && entry.name.startsWith('sync-'))
+  assert.equal(snapshotDirs.length, 0, 'no unused sync snapshot is left behind')
+})
+
+test('M1 changing a regular file does not resend or back up unchanged nested Git repositories', async t => {
+  const h = await createSyncHarness(t)
+  await seedNestedGitRepo(h)
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const incomingPath = join(h.targetHome, 'lan-migration', 'sync', 'incoming.json')
+  const before = JSON.parse(await readFile(incomingPath, 'utf8'))
+  const beforeDigest = before.workspaces[0].gitRepositories[0].digest
+  const backupRoot = join(h.targetHome, 'lan-migration', 'backups')
+  const backupsBefore = new Set(await readdir(backupRoot))
+
+  await put(h.sourceRoot, 'README.md', 'sync changed outside the repository\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 2, JSON.stringify(outgoing.lastError))
+  const addedBackups = (await readdir(backupRoot)).filter(name => !backupsBefore.has(name))
+  assert.equal(addedBackups.length, 1)
+  const backup = JSON.parse(await readFile(join(backupRoot, addedBackups[0], 'backup-manifest.json'), 'utf8'))
+  assert.deepEqual(backup.overwrittenFiles.map(record => record.relativePath).sort(), ['README.md'])
+  assert.deepEqual(backup.replacedRepositories, [], 'the unchanged repository is not replaced or backed up')
+  const incoming = JSON.parse(await readFile(incomingPath, 'utf8'))
+  assert.equal(incoming.workspaces[0].gitRepositories?.length, 1)
+  assert.equal(incoming.workspaces[0].gitRepositories[0].digest, beforeDigest,
+    'the target keeps the verified Git baseline without re-fingerprinting every repository')
+  assert.equal(await readFile(join(h.targetRoot, 'repo', 'README.md'), 'utf8'), 'git repo v1\n')
+})
+
+test('M1 source snapshot cleanup removes only unreferenced sync directories and keeps a pending batch', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  const orphan = join(h.sender.snapshotsRoot, `sync-${'a'.repeat(24)}`)
+  const pending = join(h.sender.snapshotsRoot, `sync-${'b'.repeat(24)}`)
+  await mkdir(orphan, { recursive: true })
+  await mkdir(pending, { recursive: true })
+  await writeFile(join(orphan, 'manifest.json'), '{}')
+  await writeFile(join(pending, 'manifest.json'), '{}')
+  h.sender.sync.outgoing.pendingBatch = { snapshotDir: pending }
+  const result = await h.sender.sync.pruneOrphanSnapshots()
+  assert.equal(result.removed, 1)
+  await assert.rejects(stat(orphan))
+  await stat(pending)
+})
+
+test('M1 a session-only batch appends history without creating an empty target backup directory', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  const backupRoot = join(h.targetHome, 'lan-migration', 'backups')
+  const backupsBefore = (await readdir(backupRoot)).sort()
+  h.sourceSessions.get(h.sourceRootId).events.push({
+    type: 'user/message', seq: 2, time: 1004,
+    data: { role: 'user', source: { kind: 'user' }, id: 'session-only-append', content: [{ type: 'text', text: 'session-only delta' }] },
+  })
+  await h.sender.sync.tick()
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 2, JSON.stringify(outgoing.lastError))
+  assert.equal(h.receiver.getUiState().sync.incoming.batchSeq, 2)
+  assert.deepEqual((await readdir(backupRoot)).sort(), backupsBefore,
+    'a batch with no target file or repository mutation does not allocate a backup directory')
+})
+
+test('M1 changing one nested Git repository does not resend or back up an unchanged sibling', async t => {
+  const h = await createSyncHarness(t)
+  await seedNestedGitRepo(h, 'first', 'first.txt', 'first v1\n')
+  await seedNestedGitRepo(h, 'second', 'second.txt', 'second v1\n')
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const incomingPath = join(h.targetHome, 'lan-migration', 'sync', 'incoming.json')
+  const before = new Map(JSON.parse(await readFile(incomingPath, 'utf8')).workspaces[0].gitRepositories.map(item => [item.repoPath, item.digest]))
+  const backupRoot = join(h.targetHome, 'lan-migration', 'backups')
+  const backupsBefore = new Set(await readdir(backupRoot))
+
+  await put(h.sourceRoot, 'first/first.txt', 'first v2\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 2, JSON.stringify(outgoing.lastError))
+  const addedBackups = (await readdir(backupRoot)).filter(name => !backupsBefore.has(name))
+  assert.equal(addedBackups.length, 1)
+  const backup = JSON.parse(await readFile(join(backupRoot, addedBackups[0], 'backup-manifest.json'), 'utf8'))
+  assert.deepEqual(backup.replacedRepositories, [],
+    'a worktree-only change updates the existing repository instead of replacing it')
+  assert.deepEqual(backup.overwrittenFiles.map(record => record.relativePath), ['first/first.txt'])
+  assert.deepEqual(backup.incrementalRepositories.map(record => record.relativePath), ['first'])
+  const incoming = new Map(JSON.parse(await readFile(incomingPath, 'utf8')).workspaces[0].gitRepositories.map(item => [item.repoPath, item.digest]))
+  assert.notEqual(incoming.get('first'), before.get('first'))
+  assert.equal(incoming.get('second'), before.get('second'), 'the unchanged sibling keeps its target baseline')
+  assert.equal(await readFile(join(h.targetRoot, 'first', 'first.txt'), 'utf8'), 'first v2\n')
+  assert.equal(await readFile(join(h.targetRoot, 'second', 'second.txt'), 'utf8'), 'second v1\n')
+})
+
+test('M1 a legacy source Git baseline is adopted from the target without recapturing unchanged repositories', async t => {
+  const h = await createSyncHarness(t)
+  await seedNestedGitRepo(h, 'first', 'first.txt', 'first v1\n')
+  await seedNestedGitRepo(h, 'second', 'second.txt', 'second v1\n')
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  await new Promise(resolve => setTimeout(resolve, 150))
+
+  // Simulate an outgoing relationship written by 0.16.16: it has no source
+  // probe baseline or bootstrap marker, while the target already has verified
+  // content fingerprints for both repositories.
+  for (const workspace of h.sender.sync.outgoing.workspaces) delete workspace.gitRepositories
+  delete h.sender.sync.outgoing.gitBaselineVersion
+  await h.sender.sync._saveOutgoing()
+  h.sender.sync._lastGitBootstrapAttemptAt = 0
+
+  const backupRoot = join(h.targetHome, 'lan-migration', 'backups')
+  const backupsBefore = (await readdir(backupRoot)).sort()
+  let quiesceAcquires = 0
+  const originalAcquire = h.senderQuiesce.acquire.bind(h.senderQuiesce)
+  h.senderQuiesce.acquire = async (...args) => {
+    quiesceAcquires += 1
+    return await originalAcquire(...args)
+  }
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(quiesceAcquires, 0, 'matching target fingerprints avoid a needless full barrier')
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  assert.deepEqual((await readdir(backupRoot)).sort(), backupsBefore)
+  const adopted = h.sender.sync.outgoing.workspaces[0].gitRepositories ?? []
+  assert.equal(adopted.length, 2)
+  assert.equal(adopted.every(repo => typeof repo.probeDigest === 'string'), true)
+  assert.equal(adopted.every(repo => repo.version === 2 && Array.isArray(repo.files)), true,
+    'an unchanged repository gets its per-file worktree baseline without reading file contents')
+  assert.equal(h.sender.sync.outgoing.gitBaselineVersion, 1)
+
+  await put(h.sourceRoot, 'first/first.txt', 'first v2\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 2, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  const addedBackups = (await readdir(backupRoot)).filter(name => !backupsBefore.includes(name))
+  assert.equal(addedBackups.length, 1)
+  const backup = JSON.parse(await readFile(join(backupRoot, addedBackups[0], 'backup-manifest.json'), 'utf8'))
+  assert.deepEqual(backup.replacedRepositories, [])
+  assert.deepEqual(backup.overwrittenFiles.map(record => record.relativePath), ['first/first.txt'])
+  assert.deepEqual(backup.incrementalRepositories.map(record => record.relativePath), ['first'])
+  assert.equal(await readFile(join(h.targetRoot, 'second', 'second.txt'), 'utf8'), 'second v1\n')
 })
 
 test('M1 hot session append stops safely when the standby target session was used locally', async t => {
@@ -2340,14 +2533,14 @@ test('reverse rebuild reuses the old target session when the new source has extr
   assert.deepEqual(nextBaseline.markerPositions, [])
 })
 
-async function seedNestedGitRepo(h) {
-  const sourceRepo = join(h.sourceRoot, 'repo')
+async function seedNestedGitRepo(h, relative = 'repo', tracked = 'README.md', content = 'git repo v1\n') {
+  const sourceRepo = join(h.sourceRoot, ...relative.split('/'))
   await mkdir(sourceRepo, { recursive: true })
   await git(sourceRepo, 'init')
   await git(sourceRepo, 'config', 'user.name', 'Sync Git Test')
   await git(sourceRepo, 'config', 'user.email', 'sync-git@example.invalid')
   await git(sourceRepo, 'config', 'core.autocrlf', 'false')
-  await put(sourceRepo, 'README.md', 'git repo v1\n')
+  await put(sourceRepo, tracked, content)
   await git(sourceRepo, 'add', '.')
   await git(sourceRepo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial')
   return sourceRepo
@@ -2616,4 +2809,523 @@ test('M2 repeated cutover request clicks while the first is waiting send only on
   await first
   assert.equal(h.sender.getUiState().sync.outgoing.cutover.state, 'pending')
   assert.equal(h.receiver.getUiState().sync.incoming.cutover.state, 'pending')
+})
+
+test('M1 target can pause while a batch is applying and blocks only later batches', async t => {
+  const h = await createSyncHarness(t)
+  const syncId = await enrollContinuousSync(h)
+  // Simulate a batch mid-apply. Pausing must still be accepted and only stop
+  // future batches; the in-flight apply is allowed to finish.
+  h.receiver.sync._incomingBatch = { status: 'applying' }
+  await h.receiver.setSyncPaused(syncId, true)
+  assert.equal(h.receiver.getUiState().sync.incoming.status, 'paused')
+  assert.equal(h.receiver.sync.incoming.enabled, false)
+  h.receiver.sync._incomingBatch = null
+
+  await h.sender.sync.tick()
+  let source = h.sender.getUiState().sync.outgoing
+  assert.equal(source.lastError?.code, 'sync_paused')
+  assert.equal(source.batchSeq, 0)
+
+  await h.receiver.setSyncPaused(syncId, false)
+  h.sender.sync.outgoing.retryAt = 0
+  await h.sender.sync.tick()
+  source = h.sender.getUiState().sync.outgoing
+  assert.equal(source.batchSeq, 1, JSON.stringify({ error: source.lastError }))
+  assert.equal(source.lastError, null)
+  assert.equal(h.receiver.getUiState().sync.incoming.batchSeq, 1)
+})
+
+test('M1 a transient chunk connection reset is retried in-place without surfacing an upload error', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  const originalPost = h.sender._postTarget.bind(h.sender)
+  let resetsLeft = 1
+  let chunkAttempts = 0
+  h.sender._postTarget = async (address, port, path, body, headers, timeoutMs) => {
+    if (path === '/v1/sync/chunk') {
+      chunkAttempts += 1
+      if (resetsLeft > 0) {
+        resetsLeft -= 1
+        throw new Error('无法连接目标设备：ECONNRESET')
+      }
+    }
+    return originalPost(address, port, path, body, headers, timeoutMs)
+  }
+  try {
+    await h.sender.sync.tick()
+  } finally {
+    h.sender._postTarget = originalPost
+  }
+  stopAutoSync(h.sender)
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 1, JSON.stringify({ error: outgoing.lastError, pending: outgoing.pendingBatch }))
+  assert.equal(outgoing.lastError, null)
+  assert.ok(chunkAttempts >= 2, 'the interrupted chunk was sent again')
+  assert.equal(resetsLeft, 0)
+  assert.equal(h.receiver.getUiState().sync.incoming.batchSeq, 1)
+})
+
+test('continuous sync exposes freeze and snapshot progress before upload begins', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  const originalAcquire = h.senderQuiesce.acquire.bind(h.senderQuiesce)
+  let releaseFreeze
+  const freezeGate = new Promise(resolve => { releaseFreeze = resolve })
+  h.senderQuiesce.acquire = async options => {
+    await freezeGate
+    return originalAcquire(options)
+  }
+  const originalCreate = h.sender._createSnapshot.bind(h.sender)
+  let releaseSnapshot
+  const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve })
+  h.sender._createSnapshot = async spec => {
+    if (typeof spec.onProgress === 'function') {
+      spec.onProgress({ phase: 'snapshotting', filesDone: 2, bytesDone: 20, bytesTotal: null, current: 'README.md' })
+    }
+    await snapshotGate
+    return originalCreate(spec)
+  }
+
+  const tickPromise = h.sender.sync.tick()
+  const freezing = await waitUntil(
+    () => h.sender.getUiState().sync.outgoing.progress,
+    progress => progress?.phase === 'freezing',
+    'freezing progress',
+  )
+  assert.equal(freezing.phase, 'freezing')
+  assert.ok(freezing.startedAt, 'freezing progress carries a start time for the elapsed display')
+  releaseFreeze()
+
+  const snapshotting = await waitUntil(
+    () => h.sender.getUiState().sync.outgoing.progress,
+    progress => progress?.phase === 'snapshotting' && progress?.filesDone === 2,
+    'snapshot progress',
+  )
+  assert.equal(snapshotting.filesDone, 2)
+  assert.equal(snapshotting.current, 'README.md')
+  releaseSnapshot()
+  await tickPromise
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 1, JSON.stringify({ error: outgoing.lastError }))
+  assert.equal(outgoing.progress, null)
+})
+
+test('pausing continuous sync cancels an in-flight source snapshot and releases quiesce', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  const originalCreate = h.sender._createSnapshot.bind(h.sender)
+  let started
+  const startedPromise = new Promise(resolve => { started = resolve })
+  let observedSignal
+  let aborted = 0
+  let partialSnapshotDir
+  h.sender._createSnapshot = async spec => {
+    observedSignal = spec.signal
+    partialSnapshotDir = join(h.sender.snapshotsRoot, spec.sync.batchId)
+    await mkdir(partialSnapshotDir, { recursive: true })
+    await writeFile(join(partialSnapshotDir, 'partial.tmp'), 'partial')
+    started()
+    await new Promise((_resolve, reject) => {
+      const cancel = () => {
+        aborted += 1
+        reject(Object.assign(new Error('快照已取消。'), { code: 'snapshot_cancelled' }))
+      }
+      if (spec.signal?.aborted) cancel()
+      else spec.signal?.addEventListener('abort', cancel, { once: true })
+    })
+  }
+  const syncId = h.sender.getUiState().sync.outgoing.syncId
+  const tickPromise = h.sender.sync.tick()
+  await startedPromise
+  assert.equal(h.sender.quiesce.getState().active, true, 'the source tool guard is held while the snapshot is running')
+  await h.sender.setSyncPaused(syncId, true)
+  await tickPromise
+  assert.equal(observedSignal?.aborted, true, 'pause aborts the snapshot signal')
+  assert.equal(aborted, 1)
+  assert.equal(h.sender.quiesce.getState().active, false, 'pause releases the source tool guard immediately')
+  let outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.paused, true)
+  assert.equal(outgoing.lastError, null, 'an intentional pause is not recorded as a snapshot error')
+  assert.equal(outgoing.pendingBatch, null)
+  assert.equal(outgoing.progress, null)
+  assert.equal(h.sender.sync._activeBarrier, null)
+  await assert.rejects(stat(partialSnapshotDir), 'the cancelled source snapshot directory is removed')
+
+  h.sender._createSnapshot = originalCreate
+  await h.sender.setSyncPaused(syncId, false)
+  stopAutoSync(h.sender)
+  await h.sender.sync.tick()
+  outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 1, JSON.stringify({ error: outgoing.lastError }))
+  assert.equal(outgoing.lastError, null)
+  assert.equal(h.sender.quiesce.getState().active, false)
+})
+
+test('pausing continuous sync cancels while waiting for the quiesce guard', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  const acquire = h.senderQuiesce.acquire.bind(h.senderQuiesce)
+  h.senderQuiesce.acquire = async options => {
+    // The tick decides to take a barrier before calling acquire; inject a slow
+    // active agent here so acquire itself is still waiting when pause arrives.
+    h.activeAgents.push({
+      id: 'slow-quiesce-agent',
+      status: 'running',
+      whenIdle: () => new Promise(() => {}),
+    })
+    return acquire(options)
+  }
+  const syncId = h.sender.getUiState().sync.outgoing.syncId
+  const tickPromise = h.sender.sync.tick()
+  await waitUntil(
+    () => h.sender.quiesce.getState(),
+    state => state.active === true && state.stage === 'freezing' && state.waitingAgentIds.includes('slow-quiesce-agent'),
+    'quiesce waiting for an active agent',
+  )
+  await h.sender.setSyncPaused(syncId, true)
+  await tickPromise
+  assert.equal(h.sender.quiesce.getState().active, false, 'pause aborts the acquire wait and releases the guard')
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.paused, true)
+  assert.equal(outgoing.lastError, null)
+  assert.equal(h.sender.sync._activeBarrier, null)
+  h.activeAgents.length = 0
+})
+
+test('removing continuous sync cancels an in-flight source snapshot and releases quiesce', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  let started
+  const startedPromise = new Promise(resolve => { started = resolve })
+  let observedSignal
+  h.sender._createSnapshot = spec => {
+    observedSignal = spec.signal
+    started()
+    return new Promise((_resolve, reject) => {
+      const cancel = () => reject(Object.assign(new Error('快照已取消。'), { code: 'snapshot_cancelled' }))
+      if (spec.signal?.aborted) cancel()
+      else spec.signal?.addEventListener('abort', cancel, { once: true })
+    })
+  }
+  const syncId = h.sender.getUiState().sync.outgoing.syncId
+  const tickPromise = h.sender.sync.tick()
+  await startedPromise
+  assert.equal(h.sender.quiesce.getState().active, true)
+  await h.sender.removeSync(syncId)
+  await tickPromise
+  assert.equal(observedSignal?.aborted, true)
+  assert.equal(h.sender.quiesce.getState().active, false, 'removal releases the source tool guard immediately')
+  assert.equal(h.sender.getUiState().sync.outgoing, null)
+  assert.deepEqual([...h.sender.quiesce.getState().waitingAgentIds], [])
+})
+
+test('target apply stages and session counts are visible on both source and target during a batch', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  const originalApply = h.receiver._applyToTargets.bind(h.receiver)
+  h.receiver._applyToTargets = async options => {
+    options.onProgress({
+      phase: 'restoring', stage: 'files', filesDone: 1, filesTotal: 1,
+      bytesDone: 512, bytesTotal: 512,
+    })
+    options.onProgress({
+      phase: 'restoring', stage: 'sessions', filesDone: 1, filesTotal: 1,
+      bytesDone: 512, bytesTotal: 512, sessionsDone: 1, sessionsTotal: 2,
+    })
+    await new Promise(resolve => setTimeout(resolve, 1400))
+    return originalApply(options)
+  }
+
+  const tickPromise = h.sender.sync.tick()
+  const target = await waitUntil(
+    () => h.receiver.getUiState().sync.incoming.progress,
+    progress => progress?.phase === 'applying' && progress?.stage === 'sessions' && progress?.sessionsDone === 1,
+    'target session apply progress',
+  )
+  assert.equal(target.sessionsTotal, 2)
+  assert.equal(target.filesDone, 1)
+
+  const source = await waitUntil(
+    () => h.sender.getUiState().sync.outgoing.progress,
+    progress => progress?.phase === 'applying' && progress?.stage === 'sessions' && progress?.sessionsDone === 1,
+    'source follows target apply progress',
+  )
+  assert.equal(source.sessionsTotal, 2)
+  await tickPromise
+  const incoming = h.receiver.getUiState().sync.incoming
+  assert.equal(incoming.batchSeq, 1)
+  assert.ok(incoming.workspaces[0].targetSessionIds.length >= 1, 'incoming state lists mapped target session ids for history completion')
+})
+
+test('M1 sync mirrors gitignored working-tree files and updates them while keeping protected ignored files out', async t => {
+  const h = await createSyncHarness(t)
+  const repo = join(h.sourceRoot, 'project')
+  await mkdir(repo, { recursive: true })
+  await git(repo, 'init')
+  await git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+  await git(repo, 'config', 'user.name', 'LAN Migration Test')
+  await git(repo, 'config', 'user.email', 'lan-test@example.invalid')
+  await git(repo, 'config', 'core.autocrlf', 'false')
+  await put(repo, '.gitignore', 'build/\n.env.local\nnode_modules/\n')
+  await put(repo, 'tracked.txt', 'tracked\n')
+  await git(repo, 'add', '.gitignore', 'tracked.txt')
+  await git(repo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial')
+  await put(repo, 'build/output.bin', 'generated v1\n')
+  await put(repo, 'build/empty.lock', Buffer.alloc(0))
+  await put(repo, 'node_modules/pkg/index.js', 'dependency v1\n')
+  await put(repo, '.env.local', 'SECRET=do-not-copy\n')
+
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  let outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 1, JSON.stringify({ error: outgoing.lastError, status: outgoing.status }))
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'build', 'output.bin'), 'utf8'), 'generated v1\n')
+  assert.equal((await stat(join(h.targetRoot, 'project', 'build', 'empty.lock'))).size, 0)
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'node_modules', 'pkg', 'index.js'), 'utf8'), 'dependency v1\n')
+  await assert.rejects(stat(join(h.targetRoot, 'project', '.env.local')))
+
+  await put(repo, 'build/output.bin', 'generated v2\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 2, JSON.stringify({ error: outgoing.lastError, status: outgoing.status }))
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'build', 'output.bin'), 'utf8'), 'generated v2\n')
+  await assert.rejects(stat(join(h.targetRoot, 'project', '.env.local')))
+})
+
+test('M1 repository-internal incremental sync updates only changed worktree files in place', async t => {
+  const h = await createSyncHarness(t)
+  const repo = join(h.sourceRoot, 'project')
+  await mkdir(repo, { recursive: true })
+  await git(repo, 'init')
+  await git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+  await git(repo, 'config', 'user.name', 'Sync Git Test')
+  await git(repo, 'config', 'user.email', 'sync-git@example.invalid')
+  await git(repo, 'config', 'core.autocrlf', 'false')
+  await put(repo, '.gitignore', 'build/\n')
+  await put(repo, 'tracked.txt', 'tracked v1\n')
+  await git(repo, 'add', '.')
+  await git(repo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial')
+  const head = await git(repo, 'rev-parse', 'HEAD')
+  await put(repo, 'build/output.bin', 'generated v1\n')
+  await put(repo, 'build/removed.bin', 'to be removed\n')
+  await put(repo, 'build/unchanged.bin', 'constant large ignored payload\n')
+  await put(repo, 'notes.txt', 'untracked v1\n')
+
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  stopAutoSync(h.sender)
+  const backupRoot = join(h.targetHome, 'lan-migration', 'backups')
+  const backupsBefore = new Set(await readdir(backupRoot))
+
+  await put(repo, 'build/output.bin', 'generated v2\n')
+  await rm(join(repo, 'build', 'removed.bin'))
+  await put(repo, 'build/new.bin', 'new ignored payload\n')
+  await put(repo, 'notes.txt', 'untracked v2\n')
+  let pushed = null
+  const originalPush = h.sender.sync._pushSnapshot.bind(h.sender.sync)
+  h.sender.sync._pushSnapshot = async (record, batch) => {
+    pushed = batch.manifest
+    return await originalPush(record, batch)
+  }
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  h.sender.sync._pushSnapshot = originalPush
+
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 2, JSON.stringify(outgoing.lastError))
+  assert.ok(pushed)
+  const repoEntry = pushed.workspaces[0].gitRepositories[0]
+  assert.equal(repoEntry.incremental, true)
+  assert.equal(repoEntry.bundleBlobId, undefined, 'no whole-repository bundle is uploaded for a worktree-only change')
+  assert.equal(repoEntry.patchBlobId, undefined, 'no whole-repository patch is uploaded for a worktree-only change')
+  assert.deepEqual(repoEntry.files.map(item => item.path).sort(), ['build/new.bin', 'build/output.bin', 'notes.txt'])
+  assert.deepEqual(repoEntry.deletedFiles.map(item => item.path), ['build/removed.bin'])
+  assert.equal(repoEntry.files.find(item => item.path === 'build/unchanged.bin'), undefined,
+    'the unchanged large ignored file is not part of the batch')
+  assert.equal(pushed.totals.gitIncrementalFiles, 3)
+  assert.equal(pushed.totals.gitIncrementalDeletedFiles, 1)
+
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'build', 'output.bin'), 'utf8'), 'generated v2\n')
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'build', 'new.bin'), 'utf8'), 'new ignored payload\n')
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'build', 'unchanged.bin'), 'utf8'), 'constant large ignored payload\n')
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'notes.txt'), 'utf8'), 'untracked v2\n')
+  await assert.rejects(stat(join(h.targetRoot, 'project', 'build', 'removed.bin')))
+  assert.equal(await git(join(h.targetRoot, 'project'), 'rev-parse', 'HEAD'), head, 'Git state is untouched')
+
+  const addedBackups = (await readdir(backupRoot)).filter(name => !backupsBefore.has(name))
+  assert.equal(addedBackups.length, 1)
+  const backup = JSON.parse(await readFile(join(backupRoot, addedBackups[0], 'backup-manifest.json'), 'utf8'))
+  assert.deepEqual(backup.replacedRepositories, [])
+  assert.deepEqual(backup.incrementalRepositories.map(record => record.relativePath), ['project'])
+  assert.deepEqual(backup.overwrittenFiles.map(record => record.relativePath).sort(), [
+    'project/build/output.bin',
+    'project/build/removed.bin',
+    'project/notes.txt',
+  ])
+
+  const sourceBaseline = h.sender.sync.outgoing.workspaces[0].gitRepositories[0]
+  assert.equal(sourceBaseline.version, 2)
+  assert.equal(sourceBaseline.files.find(item => item.path === 'build/output.bin')?.sha256?.length, 64)
+
+  const incomingFile = JSON.parse(await readFile(join(h.targetHome, 'lan-migration', 'sync', 'incoming.json'), 'utf8'))
+  const targetBaseline = incomingFile.workspaces[0].gitRepositories.find(item => item.repoPath === 'project')
+  const actualFingerprint = await fingerprintGitRepository(join(h.targetRoot, 'project'))
+  assert.equal(targetBaseline.version, 3)
+  assert.equal(targetBaseline.digest, actualFingerprint.digest,
+    'the incrementally updated target baseline digest matches a full repository fingerprint')
+})
+
+test('M1 repository-internal incremental sync tracks dirty edits, deletions and restores to HEAD', async t => {
+  const h = await createSyncHarness(t)
+  const repo = join(h.sourceRoot, 'project')
+  await mkdir(repo, { recursive: true })
+  await git(repo, 'init')
+  await git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+  await git(repo, 'config', 'user.name', 'Sync Git Test')
+  await git(repo, 'config', 'user.email', 'sync-git@example.invalid')
+  await git(repo, 'config', 'core.autocrlf', 'false')
+  await put(repo, 'tracked.txt', 'base\n')
+  await put(repo, 'other.txt', 'other base\n')
+  await git(repo, 'add', '.')
+  await git(repo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial')
+
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  stopAutoSync(h.sender)
+  const manifests = []
+  const originalPush = h.sender.sync._pushSnapshot.bind(h.sender.sync)
+  h.sender.sync._pushSnapshot = async (record, batch) => {
+    manifests.push(batch.manifest)
+    return await originalPush(record, batch)
+  }
+  const targetRepo = join(h.targetRoot, 'project')
+
+  await put(repo, 'tracked.txt', 'dirty\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 2, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  assert.equal(manifests.at(-1).workspaces[0].gitRepositories[0].incremental, true)
+  assert.deepEqual(manifests.at(-1).workspaces[0].gitRepositories[0].files.map(item => item.path), ['tracked.txt'])
+  assert.equal(await readFile(join(targetRepo, 'tracked.txt'), 'utf8'), 'dirty\n')
+
+  await rm(join(repo, 'other.txt'))
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 3, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  assert.deepEqual(manifests.at(-1).workspaces[0].gitRepositories[0].deletedFiles.map(item => item.path), ['other.txt'])
+  await assert.rejects(stat(join(targetRepo, 'other.txt')))
+
+  await put(repo, 'tracked.txt', 'base\n')
+  await put(repo, 'other.txt', 'other base\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 4, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  const restoredEntry = manifests.at(-1).workspaces[0].gitRepositories[0]
+  assert.equal(restoredEntry.incremental, true)
+  assert.deepEqual(restoredEntry.files.map(item => item.path).sort(), ['other.txt', 'tracked.txt'])
+  assert.deepEqual(restoredEntry.deletedFiles, [])
+  assert.equal(await readFile(join(targetRepo, 'tracked.txt'), 'utf8'), 'base\n')
+  assert.equal(await readFile(join(targetRepo, 'other.txt'), 'utf8'), 'other base\n')
+  assert.deepEqual(h.sender.sync.outgoing.workspaces[0].gitRepositories[0].files, [])
+
+  const incomingFile = JSON.parse(await readFile(join(h.targetHome, 'lan-migration', 'sync', 'incoming.json'), 'utf8'))
+  const targetBaseline = incomingFile.workspaces[0].gitRepositories.find(item => item.repoPath === 'project')
+  const actualFingerprint = await fingerprintGitRepository(targetRepo)
+  assert.equal(targetBaseline.digest, actualFingerprint.digest,
+    'the target baseline follows a tracked deletion and restoration without a full re-read')
+})
+
+test('M1 repository-internal incremental sync refuses a target repository whose HEAD diverged', async t => {
+  const h = await createSyncHarness(t)
+  const repo = join(h.sourceRoot, 'project')
+  await seedNestedGitRepo(h, 'project', 'README.md', 'base\n')
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  stopAutoSync(h.sender)
+  const targetRepo = join(h.targetRoot, 'project')
+
+  await put(repo, 'README.md', 'dirty v1\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 2, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  assert.equal(await readFile(join(targetRepo, 'README.md'), 'utf8'), 'dirty v1\n')
+
+  await git(targetRepo, 'config', 'user.name', 'Local Target User')
+  await git(targetRepo, 'config', 'user.email', 'local-target@example.invalid')
+  await git(targetRepo, 'add', 'README.md')
+  await git(targetRepo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'target local commit')
+  const targetHead = await git(targetRepo, 'rev-parse', 'HEAD')
+
+  await put(repo, 'README.md', 'dirty v2\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  const outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 2, 'the failed incremental batch does not advance the source cursor')
+  assert.equal(outgoing.lastError?.code, 'target_git_state_mismatch')
+  assert.equal(await readFile(join(targetRepo, 'README.md'), 'utf8'), 'dirty v1\n',
+    'the target worktree is unchanged after the rejected incremental apply')
+  assert.equal(await git(targetRepo, 'rev-parse', 'HEAD'), targetHead)
+})
+
+test('M1 repository-internal incremental sync falls back to whole-repository replacement for staged changes', async t => {
+  const h = await createSyncHarness(t)
+  const repo = await seedNestedGitRepo(h, 'project', 'README.md', 'base\n')
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  stopAutoSync(h.sender)
+  let pushed = null
+  const originalPush = h.sender.sync._pushSnapshot.bind(h.sender.sync)
+  h.sender.sync._pushSnapshot = async (record, batch) => {
+    pushed = batch.manifest
+    return await originalPush(record, batch)
+  }
+  await put(repo, 'README.md', 'staged change\n')
+  await git(repo, 'add', 'README.md')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 2, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  const repoEntry = pushed.workspaces[0].gitRepositories[0]
+  assert.notEqual(repoEntry.incremental, true, 'a staged index change uses the full clone and patch path')
+  assert.equal(typeof repoEntry.bundleBlobId, 'string')
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'README.md'), 'utf8'), 'staged change\n')
+  const backupRoot = join(h.targetHome, 'lan-migration', 'backups')
+  const manifests = []
+  for (const name of await readdir(backupRoot)) {
+    try { manifests.push(JSON.parse(await readFile(join(backupRoot, name, 'backup-manifest.json'), 'utf8'))) } catch {}
+  }
+  assert.equal(manifests.some(manifest => (manifest.replacedRepositories ?? []).some(item => item.relativePath === 'project')), true)
+})
+
+test('M1 repository-internal incremental sync stays on the full path when the target lacks the capability', async t => {
+  const h = await createSyncHarness(t)
+  const repo = await seedNestedGitRepo(h, 'project', 'README.md', 'base\n')
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  assert.equal(h.sender.sync._gitFileIncremental(h.sender.sync.outgoing), true)
+  stopAutoSync(h.sender)
+  // Simulate a target that does not advertise the optional capability.
+  h.sender.sync.outgoing.peerCapabilities = {}
+  await h.sender.sync._saveOutgoing()
+  let pushed = null
+  const originalPush = h.sender.sync._pushSnapshot.bind(h.sender.sync)
+  h.sender.sync._pushSnapshot = async (record, batch) => {
+    pushed = batch.manifest
+    return await originalPush(record, batch)
+  }
+  await put(repo, 'README.md', 'legacy path change\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 2, JSON.stringify(h.sender.getUiState().sync.outgoing.lastError))
+  const repoEntry = pushed.workspaces[0].gitRepositories[0]
+  assert.notEqual(repoEntry.incremental, true)
+  assert.equal(typeof repoEntry.bundleBlobId, 'string')
+  assert.equal(await readFile(join(h.targetRoot, 'project', 'README.md'), 'utf8'), 'legacy path change\n')
+  assert.equal(h.sender.sync.outgoing.workspaces[0].gitRepositories[0].version, 1)
 })

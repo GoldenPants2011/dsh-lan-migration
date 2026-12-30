@@ -225,6 +225,27 @@ window.__ModuleLoader__.load({
       'sync.lastBatchDuration': 'Last batch: {duration}',
       'sync.pending': 'Pending batch #{seq}',
       'sync.progress': 'Batch in progress: {phase} · {bytesDone} / {bytesTotal}',
+      'sync.progress.working': 'Synchronizing',
+      'sync.progress.freezing': 'Freezing the source snapshot',
+      'sync.progress.freezingDetail': 'Waiting for running Agents to finish their current turn. Files and sessions will be frozen as one consistent snapshot.',
+      'sync.progress.snapshotting': 'Generating the snapshot',
+      'sync.progress.snapshotFiles': '{done} files read',
+      'sync.progress.uploading': 'Transferring content',
+      'sync.progress.receiving': 'Receiving content',
+      'sync.progress.verifying': 'Verifying the transferred content',
+      'sync.progress.materializing': 'Preparing target files',
+      'sync.progress.backup': 'Backing up target content that will be replaced',
+      'sync.progress.files': 'Writing target files',
+      'sync.progress.attachments': 'Writing session attachments',
+      'sync.progress.sessions': 'Applying to sessions',
+      'sync.progress.commit': 'Saving the sync result',
+      'sync.progress.applying': 'Applying to the target',
+      'sync.progress.waiting': 'Waiting for the target to start applying…',
+      'sync.progress.filesDetail': '{done} / {total} files',
+      'sync.progress.attachmentsDetail': '{done} / {total} attachments',
+      'sync.progress.sessionsDetail': '{done} / {total} sessions',
+      'sync.progress.bytesDetail': '{done} / {total}',
+      'sync.progress.elapsed': '{seconds} s elapsed',
       'sync.lastError': 'Sync error {code} · {time}: {message}',
       'sync.pause': 'Pause',
       'sync.resume': 'Resume',
@@ -778,6 +799,27 @@ window.__ModuleLoader__.load({
       'sync.lastBatchDuration': '上一批次耗时：{duration}',
       'sync.pending': '待重试批次 #{seq}',
       'sync.progress': '当前批次：{phase} · {bytesDone} / {bytesTotal}',
+      'sync.progress.working': '正在同步',
+      'sync.progress.freezing': '正在冻结快照',
+      'sync.progress.freezingDetail': '等待正在运行的 Agent 结束当前回合，随后把文件和会话冻结为同一份快照。',
+      'sync.progress.snapshotting': '正在生成快照',
+      'sync.progress.snapshotFiles': '已读取 {done} 个文件',
+      'sync.progress.uploading': '正在传输内容',
+      'sync.progress.receiving': '正在接收内容',
+      'sync.progress.verifying': '正在校验传输内容',
+      'sync.progress.materializing': '正在准备目标端文件',
+      'sync.progress.backup': '正在备份目标端将被覆盖的内容',
+      'sync.progress.files': '正在写入目标端文件',
+      'sync.progress.attachments': '正在写入会话附件',
+      'sync.progress.sessions': '正在应用到会话',
+      'sync.progress.commit': '正在保存同步结果',
+      'sync.progress.applying': '正在应用到目标端',
+      'sync.progress.waiting': '等待目标端开始应用…',
+      'sync.progress.filesDetail': '{done} / {total} 个文件',
+      'sync.progress.attachmentsDetail': '{done} / {total} 个附件',
+      'sync.progress.sessionsDetail': '{done} / {total} 个会话',
+      'sync.progress.bytesDetail': '{done} / {total}',
+      'sync.progress.elapsed': '已用 {seconds} 秒',
       'sync.lastError': '同步错误 {code}（{time}）：{message}',
       'sync.pause': '暂停',
       'sync.resume': '继续',
@@ -1400,6 +1442,13 @@ window.__ModuleLoader__.load({
 .dsh-lanm-job-progress { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
 .dsh-lanm-progress-track { height: 8px; width: 100%; overflow: hidden; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); }
 .dsh-lanm-progress-fill { height: 100%; min-width: 0; border-radius: inherit; background: var(--dsw-alias-brand-primary); transition: width 0.25s ease; }
+.dsh-lanm-sync-progress { margin-top: 10px; padding: 11px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
+.dsh-lanm-sync-progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.dsh-lanm-sync-progress-title { font-weight: 600; overflow-wrap: anywhere; }
+.dsh-lanm-sync-progress-percent { flex: none; color: var(--dsw-alias-brand-primary); font-variant-numeric: tabular-nums; }
+.dsh-lanm-sync-progress-detail { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 12px; margin-top: 7px; font-size: 12px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+.dsh-lanm-sync-progress-elapsed { flex: none; color: var(--dsw-alias-label-secondary); }
+.dsh-lanm-progress-track.is-indeterminate .dsh-lanm-progress-fill { animation: dsh-lanm-indeterminate 1.4s ease-in-out infinite; }
 .dsh-lanm-job-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 12px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
 .dsh-lanm-session-map { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
 .dsh-lanm-job-result { margin-top: 10px; padding: 9px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-base); overflow-wrap: anywhere; }
@@ -1455,7 +1504,8 @@ window.__ModuleLoader__.load({
 .dsh-lanm-peer-paused { display: flex; align-items: flex-start; gap: 7px; margin-top: 9px; padding: 8px 11px; border: 1px solid var(--lanm-accent-border); border-radius: 8px; background: var(--lanm-accent-soft); color: var(--lanm-accent); font-size: 12.5px; font-weight: 650; line-height: 1.55; }
 .dsh-lanm-peer-paused svg { flex: 0 0 auto; margin-top: 2px; }
 @keyframes dsh-lanm-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .dsh-lanm-spinner { animation: none; border-color: var(--dsw-alias-border-l2); border-top-color: var(--dsw-alias-brand-primary); } .dsh-lanm-progress-fill, .dsh-lanm-flow-node { transition: none; } }
+@keyframes dsh-lanm-indeterminate { 0% { transform: translateX(-120%); } 100% { transform: translateX(320%); } }
+@media (prefers-reduced-motion: reduce) { .dsh-lanm-spinner { animation: none; border-color: var(--dsw-alias-border-l2); border-top-color: var(--dsw-alias-brand-primary); } .dsh-lanm-progress-track.is-indeterminate .dsh-lanm-progress-fill { animation: none; width: 100% !important; opacity: 0.55; } .dsh-lanm-progress-fill, .dsh-lanm-flow-node { transition: none; } }
 @media (max-width: 640px) {
   .dsh-lanm-root { padding: 16px 14px 40px; }
   .dsh-lanm-title { font-size: 20px; }
@@ -1526,6 +1576,274 @@ window.__ModuleLoader__.load({
         requestCutover: syncId => call('requestCutover', { syncId }),
         setCutoverDecision: (syncId, approve) => call('setCutoverDecision', { syncId, approve }),
         cancelCutover: syncId => call('cancelCutover', { syncId }),
+      }
+    }
+
+    /**
+     * Load the complete history of an opened synced target session. DSH's
+     * built-in deliverables are derived per Turn, and a cold tail page only
+     * builds cards for the turns whose events are currently loaded. Page
+     * backwards with the browser's own loadOlder() instead of one giant
+     * loadThrough jump: each page publishes and renders before the next request,
+     * so the conversation and migration panel stay responsive on a long
+     * session. Only the client's in-memory history window changes.
+     */
+    function startSyncTargetHistoryCompletion(ctx, sessions) {
+      if (!ctx || !sessions || typeof sessions.binding !== 'function') return () => {}
+      const api = createApi(ctx)
+      const targets = new Set()
+      const tracked = new Map()
+      const pendingChecks = new Map()
+      let disposed = false
+      let pollTimer = null
+      let inFlight = false
+      const errorRetryDelaysMs = [2000, 5000, 10000, 20000, 30000]
+      const loadWatchdogMs = 60_000
+      // DSH's conversation view is not virtualized. Auto-loading every older
+      // page of a multi-ten-thousand-event session retains the whole history
+      // and can starve the renderer/host (making the plugins panel unable to
+      // load). Only small/medium histories are auto-completed; larger ones use
+      // DSH's normal manual scrolling, and even eligible histories are bounded.
+      const autoPageMaxInitialSeq = 6_000
+      const autoPageMaxPages = 8
+
+      function resetErrorRetry(entry) {
+        entry.errorFirstSeq = null
+        entry.errorAttempts = 0
+        entry.retryAt = 0
+      }
+
+      function conversationRetained(id) {
+        if (typeof sessions.retainInfo !== 'function') return true
+        try {
+          const info = sessions.retainInfo(id)?.getSnapshot?.()
+          if (!info) return true
+          return (info.retainedFacets?.conversation ?? 0) > 0
+        } catch {
+          return true
+        }
+      }
+
+      function check(id) {
+        if (disposed) return
+        const entry = tracked.get(id)
+        if (!entry) return
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        // DSH keeps recent session bindings alive after their conversation view
+        // is released, but bufferOlder() discards the loaded history. Do not
+        // keep paging a binding that no conversation facet is displaying.
+        if (!conversationRetained(id)) {
+          entry.lastFirstSeq = null
+          entry.autoPages = 0
+          resetErrorRetry(entry)
+          return
+        }
+        let window
+        try { window = entry.binding.eventSource.getSnapshot() } catch { return }
+        if (!window || window.hasMore !== true) {
+          entry.lastFirstSeq = null
+          entry.autoPages = 0
+          resetErrorRetry(entry)
+          return
+        }
+        const session = entry.binding.session
+        if (!session || typeof session.loadOlder !== 'function') {
+          resetErrorRetry(entry)
+          return
+        }
+        let snapshot
+        try { snapshot = session.getSnapshot() } catch { return }
+        if (!snapshot || snapshot.openState !== 'open' || snapshot.hasMore !== true) return
+        const now = Date.now()
+        const staleLoad = entry.loading === true
+          && entry.loadingSince > 0
+          && now - entry.loadingSince > loadWatchdogMs
+        if (staleLoad) {
+          // A lost page promise must not freeze this binding forever. Clearing
+          // our local latch lets the poll retry; DSH still deduplicates its own
+          // in-flight older request.
+          entry.loading = false
+          entry.loadingSince = 0
+        }
+        if (snapshot.loadingOlder || snapshot.historyLoadStatus === 'loading') {
+          if (!staleLoad) return
+        }
+        if (entry.loading) return
+        let firstSeq = null
+        for (const item of window.entries || []) {
+          if (Number.isSafeInteger(item && item.event && item.event.seq)) {
+            firstSeq = item.event.seq
+            break
+          }
+        }
+        if (firstSeq === null) return
+        if (firstSeq > autoPageMaxInitialSeq || (entry.autoPages || 0) >= autoPageMaxPages) return
+        if (snapshot.historyLoadStatus === 'error') {
+          // DSH keeps historyLoadStatus='error' until another loadOlder()
+          // succeeds. Its own retry control calls loadOlder() again, so do the
+          // same here with bounded backoff. Without this, one transient page
+          // failure strands automatic paging until the user manually scrolls.
+          if (entry.errorFirstSeq !== firstSeq) resetErrorRetry(entry)
+          if (entry.errorFirstSeq === null) entry.errorFirstSeq = firstSeq
+          if (entry.errorAttempts >= errorRetryDelaysMs.length) return
+          if (entry.retryAt > 0 && now < entry.retryAt) return
+          const delay = errorRetryDelaysMs[Math.min(entry.errorAttempts, errorRetryDelaysMs.length - 1)]
+          entry.retryAt = now + delay
+          entry.errorAttempts += 1
+          entry.lastFirstSeq = null
+        } else {
+          if (entry.errorFirstSeq !== null && entry.errorFirstSeq !== firstSeq) resetErrorRetry(entry)
+          // Remember the cursor before loading. If the promise settles without
+          // moving it while hasMore is still true, stop instead of polling in a
+          // loop; a later manual scroll or a fresh binding can resume progress.
+          if (entry.lastFirstSeq === firstSeq) return
+          entry.lastFirstSeq = firstSeq
+        }
+        entry.loading = true
+        entry.loadingSince = now
+        entry.autoPages = (entry.autoPages || 0) + 1
+        const requestSeq = (entry.requestSeq || 0) + 1
+        entry.requestSeq = requestSeq
+        let request
+        try {
+          request = session.loadOlder()
+        } catch {
+          entry.loading = false
+          entry.loadingSince = 0
+          entry.lastFirstSeq = null
+          return
+        }
+        try {
+          void Promise.resolve(request).catch(() => {}).finally(() => {
+            if (entry.requestSeq === requestSeq) {
+              entry.loading = false
+              entry.loadingSince = 0
+            }
+            if (disposed || tracked.get(id) !== entry) return
+            schedule(id)
+          })
+        } catch {
+          entry.loading = false
+          entry.loadingSince = 0
+        }
+      }
+
+      function schedule(id) {
+        if (disposed || pendingChecks.has(id)) return
+        const timer = setTimeout(() => {
+          pendingChecks.delete(id)
+          check(id)
+        }, 0)
+        pendingChecks.set(id, timer)
+      }
+
+      function syncBindings() {
+        for (const [id, entry] of tracked) {
+          if (!targets.has(id)) {
+            try { entry.unsubscribe() } catch {}
+            tracked.delete(id)
+            continue
+          }
+          let current
+          try { current = sessions.binding(id) } catch {}
+          if (current !== entry.binding) {
+            try { entry.unsubscribe() } catch {}
+            tracked.delete(id)
+          }
+        }
+        for (const id of targets) {
+          if (tracked.has(id)) continue
+          let binding
+          try { binding = sessions.binding(id) } catch {}
+          if (!binding || !binding.eventSource || typeof binding.eventSource.subscribe !== 'function') continue
+          const entry = {
+            binding,
+            lastFirstSeq: null,
+            loading: false,
+            loadingSince: 0,
+            requestSeq: 0,
+            autoPages: 0,
+            errorFirstSeq: null,
+            errorAttempts: 0,
+            retryAt: 0,
+            unsubscribe: () => {},
+          }
+          try {
+            entry.unsubscribe = binding.eventSource.subscribe(() => schedule(id))
+          } catch {
+            continue
+          }
+          tracked.set(id, entry)
+          schedule(id)
+        }
+      }
+
+      function schedulePoll() {
+        if (!disposed && pollTimer === null) pollTimer = setTimeout(() => { void poll() }, 5000)
+      }
+
+      async function poll() {
+        pollTimer = null
+        if (disposed) return
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          // Keep the lightweight timer alive so a missed visibilitychange
+          // event cannot strand automatic paging after the window returns.
+          schedulePoll()
+          return
+        }
+        if (inFlight) { schedulePoll(); return }
+        inFlight = true
+        let timeoutId = null
+        try {
+          const next = await Promise.race([
+            api.state({ includeInventory: false }),
+            new Promise(resolve => { timeoutId = setTimeout(() => resolve(null), 8000) }),
+          ])
+          if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null }
+          if (disposed) return
+          const incoming = next && next.sync ? next.sync.incoming : null
+          const nextTargets = new Set()
+          for (const workspace of (incoming && incoming.workspaces) || []) {
+            for (const id of workspace.targetSessionIds || []) {
+              if (typeof id === 'string' && id) nextTargets.add(id)
+            }
+          }
+          targets.clear()
+          for (const id of nextTargets) targets.add(id)
+          syncBindings()
+          // A hidden window pauses pagination; on the next visible poll resume
+          // every retained target binding, not only newly discovered ones.
+          for (const id of tracked.keys()) schedule(id)
+        } catch {
+          // A disconnected panel or an older peer simply leaves this helper idle.
+        } finally {
+          if (timeoutId !== null) clearTimeout(timeoutId)
+          inFlight = false
+        }
+        schedulePoll()
+      }
+
+      const onVisibility = () => {
+        if (disposed || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+        if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null }
+        if (!inFlight) void poll()
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', onVisibility)
+      }
+      void poll()
+      return () => {
+        disposed = true
+        if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null }
+        for (const timer of pendingChecks.values()) clearTimeout(timer)
+        pendingChecks.clear()
+        for (const entry of tracked.values()) {
+          try { entry.unsubscribe() } catch {}
+        }
+        tracked.clear()
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onVisibility)
+        }
       }
     }
 
@@ -1948,7 +2266,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'connection', 'locale'],
+      inject: ['slots', 'connection', 'locale', 'sessions'],
       apply(ctx) {
         const localeRegister = ctx.locale.register(NS, { en: EN, zh: ZH })
         ctx.effect(() => () => {
@@ -2068,9 +2386,76 @@ window.__ModuleLoader__.load({
             const done = Math.max(0, Math.min(bytesTotal, Number(progress?.bytesDone) || 0))
             return Math.round(done * 100 / bytesTotal)
           }
-          const filesTotal = Number(totals?.regularFiles) + Number(totals?.untrackedFiles) + Number(totals?.gitRepositories) || 0
+          const filesTotal = Number(totals?.regularFiles) + Number(totals?.untrackedFiles) + Number(totals?.ignoredFiles) + Number(totals?.gitRepositories) || 0
           if (filesTotal > 0) return Math.min(100, Math.round((Number(progress?.filesDone) || 0) * 100 / filesTotal))
           return 0
+        }
+        function clampPercent(done, total) {
+          if (!(Number(total) > 0)) return null
+          return Math.max(0, Math.min(100, Math.round((Number(done) || 0) * 100 / Number(total))))
+        }
+        function syncProgressView(progress) {
+          if (!progress || typeof progress !== 'object') return null
+          const phase = String(progress.phase || '')
+          const stage = String(progress.stage || '')
+          const filesDone = Number(progress.filesDone) || 0
+          const filesTotal = Number(progress.filesTotal) || 0
+          const sessionsDone = Number(progress.sessionsDone) || 0
+          const sessionsTotal = Number(progress.sessionsTotal) || 0
+          const attachmentsDone = Number(progress.attachmentsDone) || 0
+          const attachmentsTotal = Number(progress.attachmentsTotal) || 0
+          const bytesDone = Number(progress.bytesDone) || 0
+          const bytesTotal = Number(progress.bytesTotal) || 0
+          let titleKey = 'sync.progress.working'
+          let detail = null
+          let percent = null
+          if (phase === 'freezing') {
+            titleKey = 'sync.progress.freezing'
+            detail = translate('sync.progress.freezingDetail')
+          } else if (phase === 'snapshotting' || phase === 'snapshot_ready') {
+            titleKey = 'sync.progress.snapshotting'
+            detail = translate('sync.progress.snapshotFiles', { done: formatNumber(filesDone) })
+          } else if (phase === 'uploading' || phase === 'receiving') {
+            titleKey = phase === 'receiving' ? 'sync.progress.receiving' : 'sync.progress.uploading'
+            percent = clampPercent(bytesDone, bytesTotal)
+            if (bytesTotal > 0) detail = translate('sync.progress.bytesDetail', { done: formatBytes(bytesDone), total: formatBytes(bytesTotal) })
+          } else if (phase === 'applying') {
+            if (stage === 'files') {
+              titleKey = 'sync.progress.files'
+              percent = clampPercent(filesDone, filesTotal)
+              detail = translate('sync.progress.filesDetail', { done: formatNumber(filesDone), total: formatNumber(filesTotal) })
+            } else if (stage === 'sessions') {
+              titleKey = 'sync.progress.sessions'
+              percent = clampPercent(sessionsDone, sessionsTotal)
+              detail = translate('sync.progress.sessionsDetail', { done: formatNumber(sessionsDone), total: formatNumber(sessionsTotal) })
+            } else if (stage === 'attachments') {
+              titleKey = 'sync.progress.attachments'
+              percent = clampPercent(attachmentsDone, attachmentsTotal)
+              detail = translate('sync.progress.attachmentsDetail', { done: formatNumber(attachmentsDone), total: formatNumber(attachmentsTotal) })
+            } else if (stage === 'verifying') {
+              titleKey = 'sync.progress.verifying'
+            } else if (stage === 'materializing') {
+              titleKey = 'sync.progress.materializing'
+            } else if (stage === 'backup') {
+              titleKey = 'sync.progress.backup'
+            } else if (stage === 'commit') {
+              titleKey = 'sync.progress.commit'
+            } else if (stage === 'waiting') {
+              titleKey = 'sync.progress.applying'
+              detail = translate('sync.progress.waiting')
+            } else {
+              titleKey = 'sync.progress.applying'
+            }
+          }
+          let elapsed = null
+          const startedMs = typeof progress.startedAt === 'number'
+            ? progress.startedAt
+            : Date.parse(typeof progress.startedAt === 'string' ? progress.startedAt : '')
+          if (Number.isFinite(startedMs)) {
+            const seconds = Math.max(0, Math.floor((Date.now() - startedMs) / 1000))
+            elapsed = translate('sync.progress.elapsed', { seconds: formatNumber(seconds) })
+          }
+          return { title: translate(titleKey), detail, percent, elapsed }
         }
         function shortHash(hash) {
           return typeof hash === 'string' && hash.length > 18 ? `${hash.slice(0, 16)}…` : (hash || '')
@@ -3595,10 +3980,8 @@ window.__ModuleLoader__.load({
             const isFencedTarget = !isSource && rel.fenced === true
             const statusLabel = flipPending ? t('sync.status.flipping') : t(`sync.status.${rel.status}`)
             const progress = rel.progress
-            const progressTotal = Number(progress?.bytesTotal) || 0
-            const progressText = progress && progressTotal > 0
-              ? t('sync.progress', { phase: String(progress.phase || ''), bytesDone: formatBytes(Number(progress.bytesDone) || 0), bytesTotal: formatBytes(progressTotal) })
-              : null
+            const progressView = syncProgressView(progress)
+            const progressText = progressView ? progressView.title : null
             const sourceDeviceName = isSource
               ? (data.device.name || '')
               : (typeof rel.sourceDevice === 'string' && rel.sourceDevice ? rel.sourceDevice : (rel.sourceDevice?.name || ''))
@@ -3728,6 +4111,23 @@ window.__ModuleLoader__.load({
                   h('span', { className: `dsh-lanm-sync-summary-item ${rel.lastSuccessAt ? 'is-success' : 'is-never'}` },
                     rel.lastSuccessAt ? t('sync.lastSuccess', { time: formatDateTime(rel.lastSuccessAt) }) : t('sync.neverSynced')),
                   progressText ? h('span', { className: 'dsh-lanm-sync-summary-item is-progress' }, progressText) : null),
+                progressView ? h('div', { className: 'dsh-lanm-sync-progress', role: 'group', 'aria-label': progressView.title },
+                  h('div', { className: 'dsh-lanm-sync-progress-head' },
+                    h('span', { className: 'dsh-lanm-sync-progress-title' }, progressView.title),
+                    progressView.percent !== null ? h('span', { className: 'dsh-lanm-sync-progress-percent' }, `${progressView.percent}%`) : null),
+                  h('div', {
+                    className: `dsh-lanm-progress-track${progressView.percent === null ? ' is-indeterminate' : ''}`,
+                    role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100,
+                    ...(progressView.percent !== null ? { 'aria-valuenow': progressView.percent } : {}),
+                  }, h('div', {
+                    className: 'dsh-lanm-progress-fill',
+                    style: progressView.percent !== null ? { width: `${progressView.percent}%` } : { width: '35%' },
+                  })),
+                  (progressView.detail || progressView.elapsed)
+                    ? h('div', { className: 'dsh-lanm-sync-progress-detail' },
+                        h('span', null, progressView.detail || ''),
+                        progressView.elapsed ? h('span', { className: 'dsh-lanm-sync-progress-elapsed' }, progressView.elapsed) : null)
+                    : null) : null,
                 isFencedTarget && !rel.fenceActive && rel.fenceError
                   ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' },
                       h('div', { className: 'dsh-lanm-alert-body' }, t('sync.fencedError', { message: rel.fenceError })))
@@ -3942,6 +4342,10 @@ window.__ModuleLoader__.load({
           order: 30,
           label: function () { return translate('title') },
         }, PanelIcon))
+        if (typeof document !== 'undefined' && ctx.sessions) {
+          ctx.effect(() => startSyncTargetHistoryCompletion(ctx, ctx.sessions),
+            'dsh-lan-migration: preload synced target history')
+        }
       },
     }
   },

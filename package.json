@@ -1,8 +1,8 @@
 {
   "name": "dsh-lan-migration",
-  "version": "0.16.10",
+  "version": "0.16.21",
   "private": true,
-  "description": "Experimental LAN migration with a dedicated sidebar operation panel: workspace files plus optional DSH conversation history with new session/workspace/path mappings and content-addressed attachments, authenticated pairing, user-approved path mappings, frozen snapshots, resumable encrypted transfer, verified target restore with backup and rollback, baseline-incremental return sync, M1-M3 continuous warm standby supporting multiple differently titled workspaces, short-downtime cutover for single-workspace relationships, ownership generations, a fenced standby source and reversible direction flips over swapped direction keys, plus local plugin-directory browsing, bounded warm-standby backup retention, wait-and-retry handling for target bulk chunk rate limits, replacement of read-only target files and lighter, visibility-aware panel polling.",
+  "description": "Experimental LAN migration with a dedicated sidebar operation panel: workspace files plus optional DSH conversation history with new session/workspace/path mappings and content-addressed attachments, authenticated pairing, user-approved path mappings, frozen snapshots, resumable encrypted transfer, verified target restore with backup and rollback, baseline-incremental return sync, M1-M3 continuous warm standby supporting multiple differently titled workspaces, short-downtime cutover for single-workspace relationships, ownership generations, a fenced standby source and reversible direction flips over swapped direction keys, plus local plugin-directory browsing, bounded warm-standby backup retention, wait-and-retry handling for target bulk chunk rate limits, lighter replacement of read-only target files, visibility-aware panel polling, live phase progress during freeze/snapshot/upload/apply, client-side completion of every completed partial historical turn (including deliveries before the loaded page), and transfer of Git-ignored working-tree files.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -43,6 +43,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale"

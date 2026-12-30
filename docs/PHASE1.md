@@ -47,6 +47,7 @@ Phase 1 在 Phase 0 的只读盘点、配对和 user-only 确认之上，增加�
 3. `git bundle create <tmp> --all HEAD`：保留历史、本地分支、标签与 HEAD。
 4. `git diff --binary HEAD`：保留已暂存/未暂存的跟踪文件改动，含二进制补丁；无改动则 `patchBlobId=null`。
 5. `git ls-files --others --exclude-standard -z`：列出未跟踪且未被 `.gitignore` 忽略的文件；再次应用默认敏感/缓存/临时排除；符号链接跳过；作为 `git-untracked` blob。
+5.1（0.16.13）`git ls-files --others --ignored --exclude-standard -z`：列出被 `.gitignore` 忽略的工作树文件；`isGitIgnoredPathTransferable()` 只排除凭据、私钥、私有材料、机器相关配置与 `.git` 元数据，`build`/`node_modules`/缓存/依赖/运行时目录若被 Git 忽略则保留；只接受普通文件，符号链接跳过；作为 `git-ignored` blob 写入 `ignoredFiles`。目标端在 clone/patch 与 `untrackedFiles` 之后恢复；切换指纹也会覆盖这些已传输文件（旧基线使用 legacy 指纹过渡一次）。
 6. 记录 `refs/heads/*` 与 `refs/tags/*` 的 `{name,commit}`，以及 `headCommit`、`headBranch`/`detached`。
 7. `git remote` 的 URL 经 `sanitizeRemoteUrl()` 去除 URL 内嵌用户名/口令（如 `https://user:secret@host/...` → `https://host/...`），记录 `redactedRemoteCount`。不读取系统凭据管理器，不记录 token。
 8. 记录源仓库解析后的 `core.autocrlf`（`true`/`false`/`input`，未设置按 `false`），恢复时用于 clone 与 apply 以保持行尾。
@@ -81,15 +82,18 @@ Git 可执行文件选择（0.6.1）：`resolveGitExecutables()` 会探测官方
       "remotes": [{ "name": "origin", "url": "https://example.com/repo.git" }],
       "bundleBlobId": "<sha256>",
       "patchBlobId": "<sha256>|null",
-      "untrackedFiles": [{ "path": "notes/x.txt", "size": 1, "mtimeMs": 0, "mode": 420, "blobId": "<sha256>" }]
+      "untrackedFiles": [{ "path": "notes/x.txt", "size": 1, "mtimeMs": 0, "mode": 420, "blobId": "<sha256>" }],
+      "ignoredFiles": [{ "path": "build/output.bin", "size": 123, "mtimeMs": 0, "mode": 420, "blobId": "<sha256>" }]
     }]
   }],
   "blobs": [{ "id": "<sha256>", "size": 123, "sha256": "<sha256>", "kinds": ["file"] }],
-  "totals": { "workspaces": 1, "regularFiles": 1, "gitRepositories": 1, "untrackedFiles": 1, "blobs": 4, "bytes": 456 }
+  "totals": { "workspaces": 1, "regularFiles": 1, "gitRepositories": 1, "untrackedFiles": 1, "ignoredFiles": 1, "blobs": 4, "bytes": 456 }
 }
 ```
 
 快照完成后不再读取源工作区；后续传输只使用 `blobs/` 与 `manifest.json`。
+
+零字节 blob（0.16.14）：空文件哈希为 `e3b0c442…`。源端对 `size === 0` 的文件本来就跳过全部分块；目标端 `verifyStagingBlobs()` 现在在清单声明 0 字节而暂存文件缺失时先创建空文件，再按常规校验大小与 SHA-256。该修复覆盖持续同步与一次性迁移，非空 blob 缺失仍报 `blob_missing`。
 
 ## 加密传输（`lib/service.js`）
 
@@ -154,21 +158,24 @@ dsh-lan-migration/v1/transfer-chunk|<pairingId>|<migrationId>|<blobId>|<offset>
 ## 目标端校验、恢复与回滚（`lib/restore.js`）
 
 - `verifyStagingBlobs()`：校验所有 blob ID 格式、唯一性、文件类型、大小与 SHA-256。
+- `prepareSessionRestore()`（0.16.15）：复用旧目标会话时，若追加的 `tool/result` surface 替换只在 `cwd`/`path` 的 Windows 盘符大小写、斜杠或尾部分隔符上与新映射不同，先把该替换的非 `content` 字段对齐到目标既有工具结果，再重算追加后的基线哈希；真实非 `content` 差异仍原样交给 DSH 拒绝。
 - `materializeTree()`：只写 `dataDir/transfers/<jobId>/tree`，不触碰最终目标。Git 输出/ref/remote 做参数与格式校验，参数由 `spawn` 数组传递，无 shell。
 - `applyToTargets()` 预检（所有目标任何写入之前）：
   - 目标根为绝对非根路径，且与插件数据目录、其它目标根不重叠；
   - 目标已有目录不得是符号链接/非目录；普通文件的目标路径若已存在必须是普通文件；
   - 一次性迁移/回传的 Git 仓库目标路径必须不存在（任何已有仓库/占位都拒绝）；持续同步（`workspace.sync`）允许目标已有普通 Git 仓库目录，但该目录必须含 `.git`，非 Git 目录、符号链接或文件仍拒绝；
+  - 持续同步的仓库内增量条目（`repo.incremental === true`，0.16.21）要求目标仓库已存在且是含 `.git` 的普通目录；目标仓库 HEAD、全部 heads/tags 引用与当前分支在应用前必须与批次一致，否则以 `target_git_state_mismatch` 拒绝原位更新；
   - 普通文件路径不能与 Git 仓库目标路径重叠；目录/仓库路径不能相交错误。
-- 备份：先遍历所有将被覆盖的普通文件，复制到 `dataDir/backups/<jobId>-<time>/files/...`，保留 mode/mtime；持续同步批次还会把将被替换或删除的已有 Git 仓库整体复制到备份目录的 `repos/ws-xxx/<repoPath>`，写 `backup-manifest.json` 的 `replacedRepositories`。备份阶段失败时不改目标。
+- 备份：先遍历所有将被覆盖的普通文件，复制到 `dataDir/backups/<jobId>-<time>/files/...`，保留 mode/mtime；持续同步批次还会把将被替换或删除的已有 Git 仓库整体复制到备份目录的 `repos/ws-xxx/<repoPath>`，写 `backup-manifest.json` 的 `replacedRepositories`。0.16.21 的仓库内增量条目只把本批会被覆盖/删除的文件复制到 `files/ws-xxx/<repoPath>/<path>`（并记入 `overwrittenFiles`），同时写 `incrementalRepositories` 摘要，不复制整个仓库；备份阶段失败时不改目标。
 - 应用：
   - 逐级创建目标目录并记录新建目录；
   - 普通文件从 staging 复制到目标同目录随机 `.lanm-*.tmp`，设置元数据，再 `rename` 替换；记录新文件或覆盖备份映射；0.12.3 起 Windows 上若目标已存在且带只读属性，会临时清除只读位后再 `rename`，替换失败则恢复原权限；
   - Git 仓库从 staging 树 `fs.cp` 到目标路径；一次性迁移/回传要求目标不存在；持续同步若目标已有 Git 仓库，先按备份记录删除并用新仓库替换，否则按新建仓库处理；
+  - 0.16.21 仓库内增量条目不从 staging 树复制仓库：核对目标仓库 Git 状态后，从 blob 原子替换 `files` 中的工作树文件，并删除 `deletedFiles` 中的路径；每个文件/删除都记入回滚状态，沿用逐文件备份恢复；
   - 已完成文件/仓库保持本地独有文件不变。
 - 应用阶段任何错误：逆序恢复已覆盖文件（从备份复制并回元数据；Windows 上目标若为只读先临时清除只读位，失败时恢复）、删除新建文件、删除新建 Git 仓库、从备份恢复被替换/删除的旧 Git 仓库、移除新建空目录。返回 `{status:'failed',code,message,rollback:'succeeded'|'failed',rollbackErrors?,backupDir,appliedBeforeFailure}`。备份始终保留。
 - 目标根路径的盘符必须存在且目标端可写；路径仅通过字符串校验但盘符缺失时，会在实际创建目录阶段以 `ENOENT` 失败，此时 `appliedBeforeFailure` 为 0，不写入业务文件。字符串路径校验不替代真实磁盘可用性验证。
-- 成功结果写入 `transfers/<jobId>/restore-result.json`，并返回 `{status:'done',applied:{workspaces,files,gitRepositories,bytes},backupDir,overwrittenFiles}`。
+- 成功结果写入 `transfers/<jobId>/restore-result.json`，并返回 `{status:'done',applied:{workspaces,files,gitRepositories,incrementalGitRepositories,bytes},backupDir,overwrittenFiles}`（`incrementalGitRepositories` 为 0.16.21 新增）。
 
 `files` 只统计普通文件；未跟踪文件数量在清单 `totals.untrackedFiles` 中。
 
@@ -211,7 +218,7 @@ dsh-lan-migration/v1/transfer-chunk|<pairingId>|<migrationId>|<blobId>|<offset>
 - 不持久化配对、审批或传输任务；Host 重启后旧配对失效，不能续传。源端快照可能在 `$DSH_HOME/lan-migration/snapshots` 留下失败/取消残留；目标端 staging/backup 也会保留，需人工清理或使用备份恢复。
 - 仅支持工作区内嵌套 Git 工作树；不支持工作区根级 Git 仓库、子模块、空仓库、Git LFS 特殊对象、worktree 独立 gitdir 等高级形态（部分会被明确拒绝，部分按普通 clone 语义处理）。
 - 不保留 Git index 的暂存/未暂存区分：暂存与未暂存改动合并成一个工作树 patch，恢复后为工作树改动；分支、标签、HEAD、remote URL 保留。
-- 不保留忽略文件、构建产物（除非已被 Git 跟踪并包含在历史 bundle 中）、符号链接、ACL/ADS/创建时间等；普通文件的 mode 仅按 chmod 尽力保留。
+- 不保留凭据、私钥、机器配置等默认排除内容、符号链接、ACL/ADS/创建时间等；嵌套 Git 中被 `.gitignore` 忽略的非敏感普通文件（包括构建产物）自 0.16.13 起会随同步传输（见 5.1）；普通文件的 mode 仅按 chmod 尽力保留。
 - 一次性迁移/回传目标端已有 Git 仓库直接拒绝；0.12.1 起持续同步会在先备份旧仓库后替换目标 Git 仓库。目标端普通文件与持续同步的旧仓库都在覆盖前备份，但没有“从备份一键回滚”的界面/API，需要人工按 backup-manifest 恢复。
 - 每个发起端同时只运行一个出站迁移；一个工作区的 DSH 环境若有多目录资源则拒绝。
 - 插件级冻结不是操作系统级冻结；严格“停源 DSH + 独立 bootstrap”模式不在本阶段。
@@ -219,11 +226,12 @@ dsh-lan-migration/v1/transfer-chunk|<pairingId>|<migrationId>|<blobId>|<offset>
 ## 测试覆盖（`tests/`）
 
 - `quiesce.test.mjs`：guard 白名单/拒绝、等待 idle、flush 次序、超时释放、取消、幂等 release。
-- `snapshot.test.mjs`：真实临时 Git 仓库 + 普通文件；可选 `_work`；排除/敏感；bundle 历史、分支、标签、dirty patch、staged 新文件、untracked、ignored 排除；remote 凭据剥离；blob 校验；恢复内容/分支/remote；已有文件备份/本地独有文件保留；注入 apply 失败回滚；敏感 tracked 与根级 Git 拒绝。
+- `snapshot.test.mjs`：真实临时 Git 仓库 + 普通文件；可选 `_work`；排除/敏感；bundle 历史、分支、标签、dirty patch、staged 新文件、untracked、ignored 文件传输（含零字节文件）；remote 凭据剥离；blob 校验与缺失零字节暂存 blob 补齐；恢复内容/分支/remote；已有文件备份/本地独有文件保留；注入 apply 失败回滚；敏感 tracked 与根级 Git 拒绝。
 - `migration.test.mjs`：两个真实 `MigrationService` 通过 loopback LAN 配对、计划、路径映射批准、显式开始；注入分块上传中断→目标偏移续传；坏分块被拒绝且进度不变；恢复后文件/Git 校验；第二次目标已有 Git 仓库冲突在应用前失败。
 - `remote.test.mjs`：Remote 包装器将批准选择与 `pathMappings` 原样转发给服务层。
 - `migration.test.mjs` 还注入首次冻结超时，验证失败任务没有目标传输、标记可重试，并能在同一已批准请求上重试后继续完成。
 - `sessions.test.mjs`：会话闭包/附件引用；目标显式勾选后新 ID、cwd、父会话与事件的会话/路径引用重映射；图片/文件附件复制；注入工作区挂接失败的全量回滚与重试成功。
+- `sessions.test.mjs`（0.16.15）：模拟 DSH 的 `tool/result` surface 校验；复用旧目标会话时，旧目标根与新建关系目标根盘符大小写不同，追加的替换仅内容变化时通过，真实非 `content` 字段变化仍拒绝。
 - `service.test.mjs` 新增角色互锁用例：发送端计划处于待审/已批准时接收端不能发送反向计划（`role_locked_receiver`）；接收端拒绝后发送端未刷新前反向发送被远端拒绝（`role_locked_sender`），刷新后可成功反向并锁定新接收端；注入活动入站记录时 `startMigration`/`retryMigration` 被拒绝且任务状态不变；活动发送端收到 `/v1/transfers/begin` 被拒绝；双向配对的两端同时 `sendRequest()` 时断言最多一方成功、最多一条入站请求，之后接收端本地被锁定，双方均失败时固定一侧重试可成功。
 - `service.test.mjs` 新增脱机与停止计划用例（0.7.0）：接收端 0.6.x 退出后，发送端前两次失败不重置、达到 3 次阈值后自动重置并显示 `lastReset.reason='peer_offline'`、设备名正确，重新开始接收后提示清除；接收端以注入时钟验证心跳超过 10 秒才重置、未超时保持等待；`stopPlan()` 在有活动任务时以 `migration_busy` 拒绝，无活动任务时重置本机并通知对端同步重置，失败历史任务保留且 `flowDetached=true`、`resumable=false`；客户端测试补充“已分离历史任务不驱动顶部链”与按钮/提示/翻译键断言。
 - 既有 `protocol.test.mjs`、`inventory.test.mjs`、`service.test.mjs`、`client.test.mjs` 继续回归 Phase 0 与本地化/资源检查。

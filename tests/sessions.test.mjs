@@ -24,7 +24,7 @@ import {
   summarizeSessionEvents,
 } from '../lib/session-publish.js'
 import { appendEventsToLiveSession } from '../lib/session-append.js'
-import { SessionRestoreTransaction } from '../lib/session-restore.js'
+import { prepareSessionRestore, SessionRestoreTransaction } from '../lib/session-restore.js'
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function waitFor(read, done, label, timeoutMs = 60_000) {
@@ -732,7 +732,7 @@ test('live append preserves ignorable plugin records between ordinary batches', 
   assert.equal(partialLive.log.length, 1, 'the ordinary batch was committed before the plugin record failure')
 })
 
-test('session restore appends cold target sessions before the single live session', async () => {
+test('session restore appends cold target sessions before live sessions', async () => {
   const calls = []
   const packageFor = (id, seq) => ({
     action: 'append',
@@ -766,13 +766,13 @@ test('session restore appends cold target sessions before the single live sessio
   assert.equal(result.updatedSessions, 2)
 })
 
-test('session restore refuses a batch with multiple live target append sessions before mutating any', async () => {
-  let appends = 0
+test('session restore allows multiple live target append sessions in package order', async () => {
+  const calls = []
   const target = {
     home: 'C:\\virtual-home',
     async isSessionLive() { return true },
     async checkpointSession(id) { return { id } },
-    async appendSession() { appends += 1; return [] },
+    async appendSession(id, events) { calls.push(id); return structuredClone(events) },
     async discardSessionCheckpoint() {},
   }
   const packageFor = id => ({
@@ -792,8 +792,122 @@ test('session restore refuses a batch with multiple live target append sessions 
     workspaceGroups: [],
     attachments: [],
   })
-  await assert.rejects(transaction.apply(), error => error.code === 'sync_target_multiple_live_sessions')
-  assert.equal(appends, 0)
+  const result = await transaction.apply()
+  assert.deepEqual(calls, ['session-live-a', 'session-live-b'])
+  assert.equal(result.updatedSessions, 2)
+})
+
+test('session restore marks earlier live appends unsafe when a later live append fails', async () => {
+  const calls = []
+  const marked = []
+  const restored = []
+  const packageFor = id => ({
+    action: 'append',
+    header: { id, version: 4 },
+    record: { sourceSessionId: `source-${id}`, workspaceId: 'ws-test', root: true },
+    root: true,
+    originalEvents: [],
+    appendSuffix: [{ type: 'user/message', seq: 0, time: 1, data: { role: 'user' } }],
+    localBaselineEvents: 1,
+    markerPositions: [],
+  })
+  const target = {
+    home: 'C:\\virtual-home',
+    async isSessionLive() { return true },
+    async checkpointSession(id) { return { id } },
+    async appendSession(id, events) {
+      calls.push(id)
+      if (id === 'session-live-b') {
+        throw Object.assign(new Error('live append failed'), { livePartialCommit: true })
+      }
+      return structuredClone(events)
+    },
+    async discardSessionCheckpoint() {},
+    async restoreSessionCheckpoint(checkpoint) { restored.push(checkpoint.id) },
+    async markSessionAppendUnsafe(id) { marked.push(id) },
+  }
+  const transaction = new SessionRestoreTransaction({
+    target,
+    packages: [packageFor('session-live-a'), packageFor('session-live-b')],
+    idMap: new Map(),
+    workspaceGroups: [],
+    attachments: [],
+  })
+  await assert.rejects(transaction.apply(), error => /live append failed/.test(error.message))
+  const errors = await transaction.rollback()
+  assert.deepEqual(errors, [])
+  assert.deepEqual(calls, ['session-live-a', 'session-live-b'])
+  assert.deepEqual(marked, ['session-live-a'], 'a live session already appended in this batch must be disabled until restart')
+  assert.deepEqual(restored, ['session-live-b', 'session-live-a'])
+})
+
+test('session restore marks live appends unsafe when a later archive step fails', async () => {
+  const marked = []
+  const restored = []
+  const target = {
+    home: 'C:\\virtual-home',
+    async isSessionLive() { return true },
+    async checkpointSession(id) { return { id } },
+    async appendSession(id, events) { return structuredClone(events) },
+    async discardSessionCheckpoint() {},
+    async restoreSessionCheckpoint(checkpoint) { restored.push(checkpoint.id) },
+    async markSessionAppendUnsafe(id) { marked.push(id) },
+    async getArchivedSessionIds() { return [] },
+    async setSessionArchived() {
+      throw Object.assign(new Error('archive failed'), { code: 'session_archive_update_failed' })
+    },
+  }
+  const transaction = new SessionRestoreTransaction({
+    target,
+    packages: [{
+      action: 'append',
+      header: { id: 'session-live-a', version: 4 },
+      record: { sourceSessionId: 'source-session-live-a', workspaceId: 'ws-test', root: true },
+      root: true,
+      originalEvents: [],
+      appendSuffix: [{ type: 'user/message', seq: 0, time: 1, data: { role: 'user' } }],
+      localBaselineEvents: 1,
+      markerPositions: [],
+    }],
+    idMap: new Map(),
+    workspaceGroups: [],
+    attachments: [],
+    archiveEntries: [{ targetSessionId: 'session-live-a', sourceSessionId: 'source-session-live-a', archived: true }],
+  })
+  await assert.rejects(transaction.apply(), error => error.code === 'session_archive_update_failed')
+  const errors = await transaction.rollback()
+  assert.deepEqual(errors, [])
+  assert.deepEqual(marked, ['session-live-a'])
+  assert.deepEqual(restored, ['session-live-a'])
+})
+
+test('session restore reports per-session apply progress', async () => {
+  const progress = []
+  const target = {
+    async createSession() { return { inheritedEventCount: 0 } },
+  }
+  const packageFor = id => ({
+    action: 'create',
+    header: { id, version: 4 },
+    record: { sourceSessionId: `source-${id}`, workspaceId: 'ws-progress', root: true },
+    root: true,
+    events: [],
+  })
+  const transaction = new SessionRestoreTransaction({
+    target,
+    packages: [packageFor('session-progress-a'), packageFor('session-progress-b')],
+    idMap: new Map(),
+    workspaceGroups: [],
+    attachments: [],
+  })
+  const result = await transaction.apply({ onProgress: value => progress.push({ ...value }) })
+  assert.equal(result.createdSessions, 2)
+  assert.ok(progress.length >= 3)
+  assert.ok(progress.every(value => value.stage === 'sessions'))
+  assert.equal(progress[0].sessionsDone, 0)
+  assert.equal(progress[0].sessionsTotal, 2)
+  assert.equal(progress.at(-1).sessionsDone, 2)
+  assert.equal(progress.at(-1).sessionsTotal, 2)
 })
 
 test('session restore rolls back an earlier archive change when a later archive fails', async () => {
@@ -828,4 +942,143 @@ test('session restore rolls back an earlier archive change when a later archive 
   assert.deepEqual(errors, [])
   assert.equal(archived.has('session-archive-a'), false, 'the earlier archive is undone by rollback')
   assert.deepEqual(calls, [['session-archive-a', true], ['session-archive-b', true], ['session-archive-a', false]])
+})
+
+test('reused target session aligns path-case-only tool result replacements before append', { skip: process.platform !== 'win32' }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-surface-reuse-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const blobsDir = join(root, 'blobs')
+  await mkdir(blobsDir, { recursive: true })
+  const sourceSessionId = 'session-44444444-4444-4444-8444-444444444444'
+  const targetSessionId = 'session-55555555-5555-4555-8555-555555555555'
+  const targetRoot = 'D:\\default-workspace'
+  const targetHeader = {
+    version: 4, id: targetSessionId, createdAt: 1000, cwd: targetRoot,
+    isSeeded: false, delegationDepth: 0, agentPreset: 'minimal',
+  }
+  const toolResultData = {
+    turn: 2,
+    step: 3,
+    message: {
+      role: 'tool',
+      source: { kind: 'tool', callId: 'call-1' },
+      toolCallId: 'call-1',
+      content: [{ type: 'text', text: 'old tool output' }],
+      isError: false,
+      id: 'tool-result-1',
+    },
+    meta: { path: 'D:\\default-workspace\\src\\a.js', offset: 3, lines: [{ number: 3, text: 'const a = 1' }] },
+  }
+  const targetStoredData = structuredClone(toolResultData)
+  targetStoredData.meta.path = 'd:\\default-workspace\\src\\a.js'
+  const replacementData = structuredClone(toolResultData)
+  replacementData.message.content = [{ type: 'text', text: 'new tool output' }]
+  const incomingEvents = [
+    {
+      type: 'user/message', seq: 0, time: 1001, surfaceOp: 'append',
+      data: { role: 'user', source: { kind: 'user' }, id: 'user-message-1', content: [{ type: 'text', text: 'hello' }] },
+    },
+    { type: 'tool/result', seq: 1, time: 1002, surfaceOp: 'append', data: structuredClone(toolResultData) },
+    {
+      type: 'tool/result', seq: 2, time: 1003,
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 }, sourceEventSeqs: [1],
+      data: replacementData,
+    },
+  ]
+  const targetSession = {
+    header: structuredClone(targetHeader),
+    events: [
+      structuredClone(incomingEvents[0]),
+      { type: 'tool/result', seq: 1, time: 1002, surfaceOp: 'append', data: targetStoredData },
+      { type: 'session/end-seed', seq: 2, time: 1004, data: {} },
+    ],
+  }
+  const target = {
+    home: join(root, 'target-home'),
+    async readSession(id) {
+      if (id !== targetSessionId) throw new Error('missing')
+      return structuredClone(targetSession)
+    },
+    async sessionExists(id) { return id === targetSessionId },
+    async canAppendSession() { return true },
+    async checkpointSession() { return structuredClone(targetSession) },
+    async restoreSessionCheckpoint(checkpoint) {
+      targetSession.header = checkpoint.header
+      targetSession.events = checkpoint.events
+    },
+    async discardSessionCheckpoint() {},
+    async appendSession(id, events) {
+      assert.equal(id, targetSessionId)
+      const combined = [...targetSession.events]
+      for (const event of events) {
+        const op = event?.surfaceOp
+        if (event?.type === 'tool/result' && op && typeof op === 'object' && op.op === 'replace') {
+          assert.equal(op.startSeq, op.endSeq, 'tool/result surface replacement must rewrite exactly one current node')
+          const original = combined.find(item => item.seq === op.startSeq)
+          assert.equal(original?.type, 'tool/result', 'tool/result surface replacement must target a current tool/result')
+          const withoutContent = data => ({ ...data, message: { ...data.message, content: null } })
+          assert.deepEqual(
+            withoutContent(original.data),
+            withoutContent(event.data),
+            'tool/result surface replacement may change only content',
+          )
+        }
+        combined.push(event)
+      }
+      targetSession.events.push(...structuredClone(events))
+    },
+    async findWorkspacesByRoot(path) {
+      return path === targetRoot ? [{
+        id: 'workspace-target', title: 'Reuse workspace', defaultEnvironmentId: 'env-target', root: targetRoot,
+        sessionIds: [targetSessionId],
+      }] : []
+    },
+    async getWorkspaceRoots() { return [targetSessionId] },
+    async attachSession() {},
+  }
+  const blob = serializeSessionExport(targetHeader, incomingEvents)
+  const blobId = sha(blob)
+  await writeFile(join(blobsDir, blobId), blob)
+  const prepared = await prepareSessionRestore({
+    manifest: {
+      schemaVersion: 2,
+      workspaces: [{
+        workspaceId: 'workspace-source',
+        title: 'Reuse workspace',
+        targetRootPath: targetRoot,
+        sessions: [{
+          sourceSessionId,
+          targetSessionId,
+          blobId,
+          size: blob.length,
+          events: incomingEvents.length,
+          root: true,
+          sync: {
+            version: 1,
+            mode: 'create',
+            sequenceStart: 0,
+            sourceEvents: incomingEvents.length,
+            markerPositions: [],
+            sourceMarkerPositions: [],
+          },
+        }],
+      }],
+      sessionAttachments: [],
+    },
+    blobsDir,
+    target,
+  })
+  assert.ok(prepared, 'a session transaction was prepared')
+  const preparedReplacement = prepared.packages[0].appendSuffix[0]
+  assert.equal(preparedReplacement.seq, 3)
+  assert.equal(preparedReplacement.surfaceOp.startSeq, 1)
+  assert.equal(preparedReplacement.data.meta.path, 'd:\\default-workspace\\src\\a.js')
+  assert.deepEqual(preparedReplacement.data.message.content, [{ type: 'text', text: 'new tool output' }])
+
+  const result = await prepared.apply()
+  assert.equal(result.updatedSessions, 1)
+  assert.equal(targetSession.events.length, 4)
+  assert.equal(targetSession.events[3].data.meta.path, 'd:\\default-workspace\\src\\a.js')
+  assert.deepEqual(targetSession.events[3].data.message.content, [{ type: 'text', text: 'new tool output' }])
+  assert.deepEqual(targetSession.events[1].data.message.content, [{ type: 'text', text: 'old tool output' }])
 })

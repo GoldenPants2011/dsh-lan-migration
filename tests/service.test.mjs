@@ -1118,3 +1118,19 @@ test('case-insensitive target rejects path-case collisions and rename tombstones
   assert.equal(check({ files: ['a'], directories: ['A'] }), 'invalid_transfer_manifest')
   assert.equal(check({ files: ['docs/Readme.md', 'docs/README.md'] }, false), null, 'POSIX stays case-sensitive')
 })
+
+test('service allows sealed sync status responses larger than the old 2 MiB default', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-status-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  let seen = null
+  const { service } = await startIsolatedNode(t, 'StatusLimit', root, {
+    postJson: async options => {
+      seen = options
+      return { status: 200, headers: {}, body: { sealed: 'large-response' } }
+    },
+  })
+  const result = await service._postTarget('127.0.0.1', 42819, '/v1/sync/status', { protocol: 1, sealed: 'x' }, {}, 10_000)
+  assert.equal(result.status, 200)
+  assert.equal(typeof seen.maxResponseBytes, 'number')
+  assert.ok(seen.maxResponseBytes >= 16 * 1024 * 1024, 'a multi-workspace encrypted sync status envelope must fit the client response limit')
+})

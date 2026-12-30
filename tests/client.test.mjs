@@ -26,7 +26,7 @@ test('Client plugin registers the localized Plugins tab, dedicated main panel, s
     assert.equal(name, 'react')
     return {}
   })
-  assert.deepEqual([...plugin.inject], ['slots', 'connection', 'locale'])
+  assert.deepEqual([...plugin.inject], ['slots', 'connection', 'locale', 'sessions'])
   plugin.apply({
     locale: {
       register(ns, dicts) { capturedLocale = { ns, dicts }; return () => {} },
@@ -834,4 +834,474 @@ test('Client labels sync errors with their time and never lets one stuck state p
   assert.match(source, /setTimeout\(\(\) => resolve\(null\), 8000\)/)
   assert.match(source, /if \(timeoutId !== null\) \{ clearTimeout\(timeoutId\); timeoutId = null \}/)
   assert.match(source, /if \(next === null\) return/)
+})
+
+test('Client sync panel exposes phase, stage, counts and elapsed progress with an animated indeterminate bar', async () => {
+  const { source } = await loadClientFactory()
+  for (const key of [
+    'freezing', 'snapshotting', 'uploading', 'receiving', 'verifying', 'materializing',
+    'backup', 'files', 'attachments', 'sessions', 'commit', 'waiting',
+  ]) {
+    assert.match(source, new RegExp(`'sync\\.progress\\.${key}'`), `missing progress title ${key}`)
+  }
+  assert.match(source, /phase === 'freezing'/)
+  assert.match(source, /stage === 'sessions'/)
+  assert.match(source, /progressView\.percent !== null/)
+  assert.match(source, /dsh-lanm-sync-progress/)
+  assert.match(source, /dsh-lanm-progress-track\$\{progressView\.percent === null \? ' is-indeterminate' : ''\}/)
+  assert.match(source, /@keyframes dsh-lanm-indeterminate/)
+  assert.match(source, /syncProgressView\(progress\)/)
+})
+
+test('Client automatically pages an opened synced target session through its complete history', async t => {
+  const source = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  let loaded = null
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    console,
+    setTimeout,
+    clearTimeout,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const plugin = loaded.factory(() => ({}))
+  const tail = [
+    { type: 'event', event: { type: 'user/message', seq: 1000, data: { turn: 135 } } },
+    { type: 'event', event: { type: 'deliverables/presented', seq: 1001, data: { turn: 135, files: [{ path: 'report.xlsx' }] } } },
+  ]
+  const historyPages = [
+    [{ type: 'event', event: { type: 'turn/start', seq: 800, data: { turn: 120 } } }],
+    [{ type: 'event', event: { type: 'turn/start', seq: 400, data: { turn: 100 } } }],
+    [
+      { type: 'event', event: { type: 'turn/start', seq: 0, data: { turn: 1 } } },
+      {
+        type: 'event',
+        event: {
+          type: 'deliverables/presented', seq: 1,
+          data: { turn: 1, files: [{ path: 'README.md' }, { path: 'PROGRESS.md' }, { path: 'report.xlsx' }] },
+        },
+      },
+    ],
+  ]
+  let entries = [...tail]
+  let queue = historyPages.map(page => [...page])
+  let hasMore = true
+  let loadingOlder = false
+  let loadOlderCalls = 0
+  let loadThroughCalls = 0
+  let notify = () => {}
+  const eventSource = {
+    getSnapshot() { return { entries, hasMore, revision: loadOlderCalls } },
+    subscribe(listener) {
+      notify = listener
+      return () => { if (notify === listener) notify = () => {} }
+    },
+  }
+  const session = {
+    getSnapshot() {
+      return { openState: 'open', hasMore, loadingOlder, historyLoadStatus: 'idle' }
+    },
+    async loadThrough() { loadThroughCalls += 1 },
+    loadOlder() {
+      loadOlderCalls += 1
+      assert.equal(loadingOlder, false, 'the next older page is requested only after the previous page settles')
+      if (queue.length === 0) {
+        hasMore = false
+        return Promise.resolve()
+      }
+      loadingOlder = true
+      notify()
+      return new Promise(resolve => {
+        setTimeout(() => {
+          entries = [...queue.shift(), ...entries]
+          hasMore = queue.length > 0
+          loadingOlder = false
+          notify()
+          resolve()
+        }, 15)
+      })
+    },
+  }
+  const binding = { eventSource, session }
+  const cleanups = []
+  t.after(() => { for (const cleanup of cleanups) cleanup() })
+  const state = {
+    sync: { incoming: { workspaces: [{ targetSessionIds: ['session-synced-target'] }] } },
+  }
+  plugin.apply({
+    locale: {
+      register() { return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { async call() { return { ok: true, value: state } } } },
+    sessions: { binding(id) { return id === 'session-synced-target' ? binding : undefined } },
+  })
+  for (let i = 0; i < 100 && !(loadOlderCalls === 3 && !hasMore); i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(loadOlderCalls, 3, 'automatic pagination loaded the three older pages in sequence')
+  assert.equal(loadThroughCalls, 0, 'the giant one-shot jump loader is not used')
+  assert.equal(entries[0].event.seq, 0)
+  assert.ok(entries.some(entry => entry.event.type === 'deliverables/presented'
+    && entry.event.data.files.length === 3), 'old multi-file deliveries are in the loaded window')
+
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(loadOlderCalls, 3, 'exhausted history triggers no further pages')
+  // DSH buffers older pages when the conversation facet is released and the
+  // same retained binding later reopens. Auto-pagination must run again then.
+  entries = entries.slice(-tail.length)
+  queue = historyPages.map(page => [...page])
+  hasMore = true
+  notify()
+  for (let i = 0; i < 100 && !(loadOlderCalls === 6 && !hasMore); i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(loadOlderCalls, 6, 'a buffered then reopened target session pages its history again')
+  assert.equal(loadThroughCalls, 0)
+  assert.equal(entries[0].event.seq, 0)
+})
+
+test('Client stops automatic history paging when an older page makes no progress', async t => {
+  const source = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  let loaded = null
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    console,
+    setTimeout,
+    clearTimeout,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const plugin = loaded.factory(() => ({}))
+  const entries = [
+    { type: 'event', event: { type: 'user/message', seq: 100, data: { turn: 20 } } },
+  ]
+  let loadingOlder = false
+  let loadOlderCalls = 0
+  let notify = () => {}
+  const eventSource = {
+    getSnapshot() { return { entries, hasMore: true, revision: loadOlderCalls } },
+    subscribe(listener) {
+      notify = listener
+      return () => { if (notify === listener) notify = () => {} }
+    },
+  }
+  const session = {
+    getSnapshot() {
+      return { openState: 'open', hasMore: true, loadingOlder, historyLoadStatus: 'idle' }
+    },
+    loadOlder() {
+      loadOlderCalls += 1
+      loadingOlder = true
+      notify()
+      return new Promise(resolve => {
+        setTimeout(() => {
+          loadingOlder = false
+          notify()
+          resolve()
+        }, 20)
+      })
+    },
+  }
+  const binding = { eventSource, session }
+  const cleanups = []
+  t.after(() => { for (const cleanup of cleanups) cleanup() })
+  const state = {
+    sync: { incoming: { workspaces: [{ targetSessionIds: ['session-synced-target'] }] } },
+  }
+  plugin.apply({
+    locale: {
+      register() { return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { async call() { return { ok: true, value: state } } } },
+    sessions: { binding(id) { return id === 'session-synced-target' ? binding : undefined } },
+  })
+  for (let i = 0; i < 50 && loadOlderCalls === 0; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(loadOlderCalls, 1, 'one empty page was requested')
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(loadOlderCalls, 1, 'a page that does not move the first event stops automatic retries')
+})
+
+test('Client retries an errored older page with backoff and completes automatic history paging', async t => {
+  const source = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  let loaded = null
+  let now = Date.now()
+  const RealDate = Date
+  class FakeDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [now])) }
+    static now() { return now }
+  }
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    console,
+    setTimeout,
+    clearTimeout,
+    Date: FakeDate,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const plugin = loaded.factory(() => ({}))
+  const tail = [{ type: 'event', event: { type: 'user/message', seq: 100, data: { turn: 20 } } }]
+  const older = [
+    { type: 'event', event: { type: 'turn/start', seq: 0, data: { turn: 1 } } },
+    { type: 'event', event: { type: 'deliverables/presented', seq: 1, data: { turn: 1, files: [{ path: 'a' }, { path: 'b' }, { path: 'c' }] } } },
+  ]
+  let entries = [...tail]
+  let hasMore = true
+  let loadingOlder = false
+  let historyLoadStatus = 'idle'
+  let loadOlderCalls = 0
+  let notify = () => {}
+  const eventSource = {
+    getSnapshot() { return { entries, hasMore, revision: loadOlderCalls } },
+    subscribe(listener) { notify = listener; return () => { if (notify === listener) notify = () => {} } },
+  }
+  const session = {
+    getSnapshot() { return { openState: 'open', hasMore, loadingOlder, historyLoadStatus } },
+    loadOlder() {
+      loadOlderCalls += 1
+      loadingOlder = true
+      historyLoadStatus = 'loading'
+      notify()
+      return new Promise(resolve => setTimeout(() => {
+        loadingOlder = false
+        if (loadOlderCalls <= 2) {
+          historyLoadStatus = 'error'
+          notify()
+          resolve()
+          return
+        }
+        entries = [...older, ...entries]
+        hasMore = false
+        historyLoadStatus = 'idle'
+        notify()
+        resolve()
+      }, 5))
+    },
+  }
+  const binding = { eventSource, session }
+  const cleanups = []
+  t.after(() => { for (const cleanup of cleanups) cleanup() })
+  const state = { sync: { incoming: { workspaces: [{ targetSessionIds: ['session-synced-target'] }] } } }
+  plugin.apply({
+    locale: {
+      register() { return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { async call() { return { ok: true, value: state } } } },
+    sessions: { binding(id) { return id === 'session-synced-target' ? binding : undefined } },
+  })
+  for (let i = 0; i < 100 && !(loadOlderCalls === 2 && historyLoadStatus === 'error'); i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(loadOlderCalls, 2, 'one transient page error was retried once')
+  assert.equal(historyLoadStatus, 'error')
+  assert.deepEqual(entries, tail, 'the failed pages did not advance the loaded window')
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(loadOlderCalls, 2, 'the next retry waits for backoff instead of spinning')
+  now += 60_000
+  notify()
+  for (let i = 0; i < 100 && !(loadOlderCalls === 3 && !hasMore); i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(loadOlderCalls, 3, 'automatic paging resumed after the error backoff')
+  assert.equal(historyLoadStatus, 'idle')
+  assert.equal(entries[0].event.seq, 0)
+  assert.equal(entries.some(entry => entry.event.type === 'deliverables/presented'), true,
+    'older multi-file delivery events are loaded after recovery')
+})
+
+test('Client pauses automatic history paging without a retained conversation facet and resumes on return', async t => {
+  const source = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  let loaded = null
+  const visibilityListeners = []
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    document: {
+      visibilityState: 'visible',
+      addEventListener(type, listener) { if (type === 'visibilitychange') visibilityListeners.push(listener) },
+      removeEventListener() {},
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const plugin = loaded.factory(() => ({}))
+  const tail = [{ type: 'event', event: { type: 'user/message', seq: 100, data: { turn: 20 } } }]
+  const page = [
+    { type: 'event', event: { type: 'turn/start', seq: 0, data: { turn: 1 } } },
+    { type: 'event', event: { type: 'deliverables/presented', seq: 1, data: { turn: 1, files: [{ path: 'a' }, { path: 'b' }] } } },
+  ]
+  let entries = [...tail]
+  let hasMore = true
+  let loadOlderCalls = 0
+  let notify = () => {}
+  let retainInfo = { retainedFacets: { conversation: 0 } }
+  const eventSource = {
+    getSnapshot() { return { entries, hasMore, revision: loadOlderCalls } },
+    subscribe(listener) { notify = listener; return () => { if (notify === listener) notify = () => {} } },
+  }
+  const session = {
+    getSnapshot() { return { openState: 'open', hasMore, loadingOlder: false, historyLoadStatus: 'idle' } },
+    loadOlder() {
+      loadOlderCalls += 1
+      entries = [...page, ...entries]
+      hasMore = false
+      notify()
+      return Promise.resolve()
+    },
+  }
+  const binding = { eventSource, session }
+  const cleanups = []
+  t.after(() => { for (const cleanup of cleanups) cleanup() })
+  const state = { sync: { incoming: { workspaces: [{ targetSessionIds: ['session-synced-target'] }] } } }
+  plugin.apply({
+    locale: {
+      register() { return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { async call() { return { ok: true, value: state } } } },
+    sessions: {
+      binding(id) { return id === 'session-synced-target' ? binding : undefined },
+      retainInfo() { return { getSnapshot() { return retainInfo } } },
+    },
+  })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(loadOlderCalls, 0, 'a retained recent binding without a conversation view is not paged in the background')
+  retainInfo = { retainedFacets: { conversation: 1 } }
+  for (const listener of visibilityListeners) listener()
+  for (let i = 0; i < 100 && loadOlderCalls === 0; i += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(loadOlderCalls, 1, 'opening the conversation view resumes automatic paging')
+  assert.equal(entries[0].event.seq, 0)
+
+  // DSH releases the conversation facet when the user navigates away and
+  // bufferOlder() replaces the loaded window with the tail page.
+  retainInfo = { retainedFacets: { conversation: 0 } }
+  entries = [...tail]
+  hasMore = true
+  notify()
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(loadOlderCalls, 1, 'no pages are requested while the conversation view is closed')
+  retainInfo = { retainedFacets: { conversation: 1 } }
+  for (const listener of visibilityListeners) listener()
+  for (let i = 0; i < 100 && loadOlderCalls === 1; i += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(loadOlderCalls, 2, 'returning to the conversation pages the buffered history again')
+  assert.equal(entries[0].event.seq, 0)
+})
+
+test('Client leaves very large synced target histories to manual scrolling', async t => {
+  const source = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  let loaded = null
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    console,
+    setTimeout,
+    clearTimeout,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const plugin = loaded.factory(() => ({}))
+  const entries = [{ type: 'event', event: { type: 'user/message', seq: 60_000, data: { turn: 130 } } }]
+  let loadOlderCalls = 0
+  const eventSource = {
+    getSnapshot() { return { entries, hasMore: true, revision: 0 } },
+    subscribe() { return () => {} },
+  }
+  const session = {
+    getSnapshot() { return { openState: 'open', hasMore: true, loadingOlder: false, historyLoadStatus: 'idle' } },
+    loadOlder() {
+      loadOlderCalls += 1
+      return Promise.resolve()
+    },
+  }
+  const binding = { eventSource, session }
+  const cleanups = []
+  t.after(() => { for (const cleanup of cleanups) cleanup() })
+  const state = { sync: { incoming: { workspaces: [{ targetSessionIds: ['session-synced-target'] }] } } }
+  plugin.apply({
+    locale: {
+      register() { return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { async call() { return { ok: true, value: state } } } },
+    sessions: { binding(id) { return id === 'session-synced-target' ? binding : undefined } },
+  })
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(loadOlderCalls, 0, 'a history whose tail page starts after 6,000 events is not auto-preloaded')
+})
+
+test('Client bounds automatic history paging to eight pages even when more history exists', async t => {
+  const source = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  let loaded = null
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    console,
+    setTimeout,
+    clearTimeout,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const plugin = loaded.factory(() => ({}))
+  let entries = [{ type: 'event', event: { type: 'user/message', seq: 100, data: { turn: 20 } } }]
+  let hasMore = true
+  let loadOlderCalls = 0
+  let notify = () => {}
+  const eventSource = {
+    getSnapshot() { return { entries, hasMore, revision: loadOlderCalls } },
+    subscribe(listener) { notify = listener; return () => { if (notify === listener) notify = () => {} } },
+  }
+  const session = {
+    getSnapshot() { return { openState: 'open', hasMore, loadingOlder: false, historyLoadStatus: 'idle' } },
+    loadOlder() {
+      loadOlderCalls += 1
+      entries = [{ type: 'event', event: { type: 'turn/start', seq: 100 - loadOlderCalls, data: { turn: 1 } } }, ...entries]
+      hasMore = loadOlderCalls < 12
+      notify()
+      return Promise.resolve()
+    },
+  }
+  const binding = { eventSource, session }
+  const cleanups = []
+  t.after(() => { for (const cleanup of cleanups) cleanup() })
+  const state = { sync: { incoming: { workspaces: [{ targetSessionIds: ['session-synced-target'] }] } } }
+  plugin.apply({
+    locale: {
+      register() { return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { async call() { return { ok: true, value: state } } } },
+    sessions: { binding(id) { return id === 'session-synced-target' ? binding : undefined } },
+  })
+  for (let i = 0; i < 100 && loadOlderCalls < 8; i += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(loadOlderCalls, 8, 'automatic pagination stops after eight pages and leaves the rest for manual scrolling')
+  assert.equal(hasMore, true)
 })
