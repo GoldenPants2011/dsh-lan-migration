@@ -113,9 +113,11 @@ test('Client plugin registers the localized Plugins tab, dedicated main panel, s
   assert.match(source, /disabled: !!busy \|\| receiverLocked,[\s\S]{0,220}api\.sendRequest\(pair\.pairingId\)/, 'receiver lock disables sending a return plan')
   assert.match(source, /disabled: !!busy \|\| !\(request\.decision\?\.pathMappings\) \|\| receiverLocked,[\s\S]{0,220}api\.startMigration\(request\.requestId\)/, 'receiver lock disables starting an older outbound request')
   assert.match(source, /disabled: !!busy \|\| receiverLocked,[\s\S]{0,220}api\.retryMigration\(job\.jobId\)/, 'receiver lock disables retrying an outbound job')
-  assert.match(source, /runAction\('stop', \(\) => api\.stopListening\(\), 'notice\.stopped'\), disabled: !!busy \|\| receiverLocked/, 'receiver lock keeps the listener running')
+  assert.match(source, /runAction\('stop',[\s\S]{0,120}receiverLocked/, 'receiver lock keeps the listener running')
   assert.match(source, /stopPlan: \(\) => call\('stopPlan', \{\}\)/, 'client API exposes stopPlan')
   assert.match(source, /onClick: stopPlanAction/, 'top flow card offers the Stop plan button')
+  assert.match(source, /hasPanelState && !localFlow\.hasSyncRelationship/, 'an active continuous-sync relationship hides the one-shot Stop plan button')
+  assert.match(source, /cut.state === 'approved'[\s\S]{0,700}cutoverWithdraw/, 'an approved target takeover can be withdrawn')
   assert.match(source, /dsh-lanm-flow-head-right/, 'Stop plan button sits beside the flow role note')
   assert.match(source, /dsh-lanm-flow-reset/, 'peer offline/stop notices render in the top flow card')
   assert.match(source, /lastReset\.reason === 'peer_offline'/, 'client distinguishes offline resets from local stops')
@@ -138,8 +140,8 @@ test('Client plugin registers the localized Plugins tab, dedicated main panel, s
   assert.match(source, /\.dsh-lanm-input-highlight \{[^}]*border-color: var\(--lanm-accent-border\)[^}]*background: var\(--lanm-accent-soft\)/, 'target path highlight is visible when not focused')
   assert.match(source, /\.dsh-lanm-input-highlight:disabled \{[^}]*border-color: var\(--dsw-alias-border-l1\)/, 'disabled target path is not painted as editable')
   // 0.7.6: directory indications on both sides and the highlighted local path text.
-  assert.match(source, /className: 'dsh-lanm-field-label dsh-lanm-dir-label' \}, `\$\{t\('dirs\.snapshotReceive'\)\} · \$\{t\('incoming\.targetPath'\)\}`/, 'the local target-path label text is highlighted and names the snapshot receive directory')
-  assert.match(source, /className: 'dsh-lanm-dir-label' \}, t\('dirs\.snapshotSource'\)\),[\s\S]{0,260}workspace\.directories\.map\(directory => directory\.path\)\.join\(' · '\)/, 'incoming workspace shows every snapshot source directory')
+  assert.match(source, /className: 'dsh-lanm-field-label dsh-lanm-dir-label' \}, `\$\{localDeviceName[\s\S]{0,120}dirs\.snapshotReceive[\s\S]{0,80}incoming\.targetPath/, 'the local target-path label text is highlighted, prefixed by the local device, and names the snapshot receive directory')
+  assert.match(source, /className: 'dsh-lanm-dir-label' \}, t\('dirs\.snapshotSource'\)\),[\s\S]{0,460}workspace\.directories\.map\(directory => directory\.path\)\.join\(' · '\)/, 'incoming workspace shows every snapshot source directory')
   assert.match(source, /className: 'dsh-lanm-dir-summary'/, 'sender request card shows a dedicated directory summary')
   assert.match(source, /dirs\.snapshotSource'\)\),\s*h\('span', \{ className: 'dsh-lanm-dir-note' \}, t\('dirs\.senderSide'\)\),/, 'sender summary labels snapshot source directories')
   assert.match(source, /dirs\.snapshotReceive'\)\),\s*h\('span', \{ className: 'dsh-lanm-dir-note' \}, t\('dirs\.receiverSide'\)\),/, 'sender summary labels the receive directories')
@@ -157,7 +159,7 @@ test('Client plugin registers the localized Plugins tab, dedicated main panel, s
   assert.match(source, /invalid_storage_root: 'err\.invalidStorageRoot'/)
   assert.match(source, /snapshot_root_inside_source: 'err\.snapshotRootInsideSource'/)
   assert.match(source, /transfer_root_inside_target: 'err\.transferRootInsideTarget'/)
-  assert.equal(zh['actions.saveStorageRoots'], '保存暂存目录')
+  assert.equal(zh['actions.saveStorageRoots'], '保存目录与保留设置')
   assert.equal(zh['dirs.snapshotSource'], '快照生成目录')
   assert.equal(zh['dirs.snapshotReceive'], '快照接收目录')
   // 0.8.0: the top-of-panel explanation about session environment and cache changes.
@@ -483,4 +485,353 @@ test('Local flow claims a role only for an active flow, lights its chain, and lo
   })
   assert.equal(startedWithoutSummary.role, 'sender')
   assert.equal(startedWithoutSummary.locked, false, 'an already-started request does not keep the role locked')
+})
+
+test('Client exposes M1 continuous warm-standby controls and constrains sync proposals', async () => {
+  const { loaded, source } = await loadClientFactory()
+  assert.match(source, /sendRequest: \(pairingId, options\) => call\('sendRequest',/)
+  assert.match(source, /startContinuousSync: requestId => call\('startContinuousSync', \{ requestId \}\)/)
+  assert.match(source, /setSyncPaused: \(syncId, paused\) => call\('setSyncPaused', \{ syncId, paused \}\)/)
+  assert.match(source, /removeSync: syncId => call\('removeSync', \{ syncId \}\)/)
+  assert.match(source, /syncTickNow: \(\) => call\('syncTickNow', \{\}\)/)
+  assert.match(source, /api\.sendRequest\(pair\.pairingId, \{ continuous: true \}\)/, 'paired sender can propose continuous sync')
+  assert.match(source, /api\.startContinuousSync\(request\.requestId\)/, 'approved sync proposal starts the persistent relationship')
+  assert.match(source, /api\.setSyncPaused\(rel\.syncId, !rel\.paused\)/, 'sync card pauses and resumes')
+  assert.match(source, /api\.removeSync\(rel\.syncId\)/, 'sync card can remove the local relationship')
+  assert.match(source, /lockSessions: Boolean\(plan\.syncProposal\)/, 'sync proposals lock history-session selection on')
+  assert.match(source, /syncProposal\) && selectionSummary\.missingSessions > 0/, 'sync approval requires history sessions for every selected workspace')
+  assert.match(source, /sync\.standbyTitle/, 'standby warning rendered')
+  assert.match(source, /sync\.lastBatchDuration/, 'batch duration metric rendered')
+  assert.match(source, /sync\.lag/, 'sync lag rendered')
+  // Dictionary coverage for the new namespace is already asserted by the
+  // first test's placeholder parity check; spot-check the user-facing text.
+  const plugin = loaded.factory(() => ({}))
+  let dicts = null
+  plugin.apply({
+    locale: {
+      register(ns, value) { dicts = value; return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { fn() },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { call() { throw new Error('not called while registering') } } },
+  })
+  assert.match(dicts.en['sync.standbyBody'], /do not run Agents/i)
+  assert.match(dicts.zh['sync.standbyBody'], /不要/)
+})
+
+test('Client exposes plugin directory browsing and warm-standby backup retention settings', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /openDirectory: kind => call\('openDirectory', \{ kind \}\)/, 'client API exposes openDirectory')
+  assert.match(source, /api\.openDirectory\(kind\)/, 'directory buttons call the local Host opener')
+  for (const kind of ['data', 'backups', 'snapshots', 'transfers']) {
+    assert.match(source, new RegExp(`kind: '${kind}'`), `directory list includes ${kind}`)
+  }
+  assert.match(source, /className: 'dsh-lanm-open-dir-row'/, 'each browsable directory renders as a labeled path row')
+  assert.match(source, /local\.browseDirsTitle/, 'directory browser has its own section')
+  assert.match(source, /syncBackupRetentionDraft, setSyncBackupRetentionDraft/, 'client keeps a retention input draft')
+  assert.match(source, /syncBackupRetention: Number\(syncBackupRetentionDraft\)/, 'saving sends the retention value with the roots')
+  assert.match(source, /'local\.syncBackupRetention': '热备备份保留数量'/)
+  assert.match(source, /'local\.syncBackupRetentionHint': '范围 1–100，默认 10。/, 'Chinese hint states the supported range and automatic triggers')
+  assert.match(source, /type: 'number',[\s\S]{0,180}min: 1, max: 100, step: 1,[\s\S]{0,260}value: syncBackupRetentionDraft/)
+  assert.match(source, /\.dsh-lanm-retention-input \{ max-width: 150px; \}/)
+  assert.match(source, /invalid_sync_backup_retention: 'err\.invalidSyncBackupRetention'/)
+  assert.match(source, /directory_open_failed: 'err\.directoryOpenFailed'/)
+  assert.match(source, /'local\.browseDirsHint': '在系统文件管理器中打开本机目录。/)
+})
+
+test('Client distinguishes request types, warns about duplicate workspace titles, and places receiving controls before storage settings', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /'incoming\.syncTitle': '需要你确认的持续同步请求'/)
+  assert.match(source, /'incoming\.returnTitle': '需要你确认的回传请求'/)
+  assert.match(source, /function incomingRequestKind\(request\)[\s\S]{0,520}return 'sync'[\s\S]{0,300}return 'return'[\s\S]{0,120}return 'migration'/)
+  assert.match(source, /const incomingHeading = incomingKind === 'sync'[\s\S]{0,260}incomingKind === 'return' \? t\('incoming\.returnTitle'\) : t\('incoming\.title'\)/)
+  assert.match(source, /h\('h2', null, incomingHeading\)/)
+  assert.match(source, /const focusedIncoming = incomingRequests\.find\(request => request\.status === 'awaiting_user'\)/)
+  assert.match(source, /awaiting && !plan\.syncProposal \? h\('div', \{ className: 'dsh-lanm-hint' \}, t\('incoming\.phase1Note'\)\) : null/, 'continuous sync does not show the one-shot migration phase note')
+  assert.match(source, /function duplicateWorkspaceTitles\(plan\)/)
+  assert.match(source, /const ambiguousDefaults = continuous && duplicateWorkspaceTitles\(request\.plan\)\.length > 0/)
+  assert.match(source, /const selected = !continuous \|\| \(!ambiguousDefaults && workspace\.workspaceId === firstWorkspaceId\)/, 'duplicate titles prevent an automatic continuous-sync selection')
+  assert.match(source, /awaiting && duplicateTitles\.length > 0[\s\S]{0,180}incoming\.duplicateTitles/)
+  assert.match(source, /duplicateTitle: duplicateTitles\.includes\(workspace\.title\)/)
+  assert.match(source, /duplicateTitle \? h\(Badge, \{ tone: 'warn' \}, t\('incoming\.duplicateTitleBadge'\)\)/)
+  assert.match(source, /plan\.syncProposal && selectionSummary\.workspaces > 0 && selectionSummary\.missingSessions > 0[\s\S]{0,180}sync\.missingSessions/)
+  assert.equal((source.match(/const localListening = active/g) || []).length, 1, 'listening controls are defined once')
+  assert.match(source, /const localListening = active[\s\S]{0,8000}const localCard = h\('div', \{ className: 'dsh-lanm-card' \}/)
+  assert.match(source, /const localCard = h\('div', \{ className: 'dsh-lanm-card' \},[\s\S]{0,2000}localListening,\s*data\.paths \? h\('div', \{ className: 'dsh-lanm-storage-settings' \}/, 'receiving and pairing controls render above directory settings')
+})
+
+test('Client M2/M3 UI exposes cutover controls, device-prefixed paths, highlighted sync buttons and a feature-aware chain', async () => {
+  const { loaded, source } = await loadClientFactory()
+  assert.match(source, /requestCutover: syncId => call\('requestCutover', \{ syncId \}\)/)
+  assert.match(source, /setCutoverDecision: \(syncId, approve\) => call\('setCutoverDecision', \{ syncId, approve \}\)/)
+  assert.match(source, /cancelCutover: syncId => call\('cancelCutover', \{ syncId \}\)/)
+  assert.match(source, /className: 'dsh-lanm-btn dsh-lanm-btn-highlight', disabled: !!busy \|\| receiverLocked \|\| syncActive,[\s\S]{0,220}sendRequest\(pair\.pairingId, \{ continuous: true \}\)/, 'sync proposal button stays highlighted')
+  assert.match(source, /className: 'dsh-lanm-btn dsh-lanm-btn-highlight', disabled: pauseDisabled,[\s\S]{0,260}api\.setSyncPaused/, 'pause/resume button stays highlighted')
+  assert.match(source, /api\.requestCutover\(rel\.syncId\)/, 'source card can request cutover')
+  assert.match(source, /api\.setCutoverDecision\(rel\.syncId, true\)/, 'target card can approve takeover')
+  assert.match(source, /api\.setCutoverDecision\(rel\.syncId, false\)/, 'target card can reject takeover')
+  assert.match(source, /api\.cancelCutover\(rel\.syncId\)/, 'source card can cancel or clear a cutover')
+  assert.match(source, /rel\.pendingBatch \|\| \(Number\(rel\.batchSeq\) \|\| 0\) < 1/, 'cutover request is disabled while a pending batch awaits confirmation')
+  assert.match(source, /sync\.cutover\.pendingBatchHint/, 'the disabled request button explains the pending batch')
+  assert.match(source, /setActionError\(\{ \.\.\.errorFrom\(caught\), action: id \}\)/, 'failed actions remember which control produced the error')
+  assert.match(source, /const cutoverActionError = actionError && String\(actionError\.action \|\| ''\)\.startsWith\('cutover'\)/, 'cutover errors are resolved for inline display')
+  assert.match(source, /cutoverActionError \? h\('div', \{ className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' \},[\s\S]{0,500}errorText\(cutoverActionError\)/, 'cutover errors are shown beside the cutover buttons')
+  assert.match(source, /generalActionError \|\| loadError \? h\('div', \{ className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' \}/, 'general action errors still render globally')
+  assert.match(source, /sync\.ownershipValue/, 'ownership generation and direction are rendered')
+  assert.match(source, /sourceDeviceName \|\| '—'\} · \$\{rel\.sourceRoot \|\| '—'\}/, 'source path is prefixed with the source device')
+  assert.match(source, /targetDeviceName \|\| '—'\} · \$\{rel\.targetRoot \|\| '—'\}/, 'target path is prefixed with the local or target device')
+  assert.match(source, /sync\.sourcePathLabel/, 'device-prefixed path labels are rendered')
+  assert.match(source, /sync\.cutover\.receiptTarget/, 'fenced old-source receipt is rendered')
+  assert.match(source, /const peerOnline = rel\.peerOnline === true/, 'peer online state is read from the sync state')
+  assert.match(source, /const peerOffline = rel\.peerOnline === false/, 'peer offline state is read from the sync state')
+  assert.match(source, /sync\.peerOfflineTitle/, 'offline peer explanation is rendered')
+  assert.match(source, /sync\.peerStatusTarget/, 'target availability row is rendered on the source card')
+  assert.match(source, /sync\.peerStatusSource/, 'source availability row is rendered on the target card')
+  assert.match(source, /sync\.peerLastSeen/, 'last authenticated contact time is rendered')
+  assert.match(source, /sync\.peerPaused/, 'online-but-paused peer state is rendered')
+  assert.match(source, /\.dsh-lanm-peer-paused \{[^}]*background: var\(--lanm-accent-soft\)[^}]*color: var\(--lanm-accent\)/, 'online-but-paused peer hint uses the persistent highlight style')
+  assert.match(source, /className: 'dsh-lanm-peer-paused', role: 'status'[\s\S]{0,180}sync\.peerPaused/, 'online-but-paused peer text is rendered in the highlighted status box')
+  assert.match(source, /sync\.peerUnknownBody/, 'unknown liveness state explains the upgrade/brief heartbeat gap')
+  assert.match(source, /sessionNotice\.feature/, 'a second paragraph after the session notice summarizes migration and warm standby')
+  assert.match(source, /sync\.flowDirection/, 'the flow card states the warm-standby direction')
+  assert.match(source, /localFlow\.syncMode[\s\S]{0,420}sync\.direction\.localToPeer/, 'the flow direction switches with the local source/target role')
+  assert.match(source, /sync\.sourceKeepTargetTitle/, 'source card uses a specific standby-target instruction')
+  assert.match(source, /sync\.targetKeepStandbyTitle/, 'target card uses a specific read-only standby instruction')
+  assert.match(source, /dsh-lanm-sync-badges/, 'the two right-hand badges share a fixed layout')
+  assert.match(source, /grid-template-columns: repeat\(2, 124px\)/, 'online and sync badges have identical fixed widths')
+  assert.match(source, /className: 'dsh-lanm-section-title-row' \},\s*h\('h2', null, t\('sync\.title'\)\)\)/, 'the sync section title no longer repeats the two status badges')
+  assert.match(source, /sync\.concepts\.ownership/, 'ownership generation meaning is explained in the sync card')
+  assert.match(source, /sync\.concepts\.cutover/, 'cutover and rollback meaning is explained in the sync card')
+  assert.match(source, /sync\.concepts\.direction/, 'direction-flipped meaning is explained in the sync card')
+
+  let dicts = null
+  const plugin = loaded.factory(() => ({}))
+  plugin.apply({
+    locale: {
+      register(ns, value) { dicts = value; return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { fn() },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { call() { throw new Error('not called while registering') } } },
+  })
+  assert.match(dicts.zh['sync.cutover.pendingTarget'], /批准/)
+  assert.match(dicts.en['sync.cutover.approvedSource'], /final delta/i)
+  assert.match(dicts.zh['sync.cutover.receiptTarget'], /隔离/)
+  assert.match(dicts.en['sync.cutover.pendingBatchHint'], /waiting/i)
+  assert.match(dicts.zh['sync.cutover.pendingBatchHint'], /等待目标端确认/)
+  assert.match(dicts.en['sync.status.offline'], /offline/i)
+  assert.match(dicts.zh['sync.status.offline'], /离线/)
+  assert.match(dicts.en['sync.peerOfflineSourceBody'], /not counted as synced/i)
+  assert.match(dicts.zh['sync.peerOfflineTargetBody'], /只读待命/)
+  assert.match(dicts.zh['sessionNotice.feature'], /持续热备/)
+  assert.match(dicts.en['sessionNotice.feature'], /Rollback is another approved cutover/i)
+  assert.match(dicts.zh['sync.sourceKeepTargetBody'], /目标端离线时，本机变更会留在本地等待/)
+  assert.match(dicts.zh['sync.targetKeepStandbyBody'], /所有权翻转完成前，本机绝不能开始写入/)
+  assert.match(dicts.zh['sync.concepts.direction'], /方向已翻转/)
+  assert.match(dicts.zh['sync.hint.syncSource'], /当前功能：持续热备源端/)
+  assert.equal(dicts.zh['sync.direction.localToPeer'], '本机 → 对端')
+  assert.equal(dicts.en['sync.direction.peerToLocal'], 'peer → this machine')
+
+  const start = source.indexOf('const FLOW_ACTIVE_STATUSES')
+  const end = source.indexOf('function Icon(', start)
+  const sandbox = {}
+  vm.runInNewContext(source.slice(start, end), sandbox, { filename: 'flow-helper.js' })
+  const derive = overrides => sandbox.deriveLocalFlow({
+    data: { listener: {} }, active: true,
+    incomingPairings: [], outgoingPairings: [], trustedPairings: [],
+    incomingRequests: [], outgoingRequests: [], transfers: [],
+    ...overrides,
+  })
+  const states = flow => Array.from(flow.steps, step => step.state)
+  const labels = flow => Array.from(flow.steps, step => step.labelKey)
+  const syncProposal = { migrationId: 'sync-plan', syncProposal: { version: 1 }, senderDevice: { name: 'Peer-PC' } }
+  const sourceProposal = derive({
+    outgoingRequests: [{ requestId: 'sync-req', status: 'pending_target', plan: syncProposal, target: { device: { name: 'Peer-PC' } }, createdAt: '2026-12-30T00:00:00Z' }],
+  })
+  assert.equal(sourceProposal.syncMode, true)
+  assert.equal(sourceProposal.mode, 'sync-proposal-source')
+  assert.equal(sourceProposal.role, 'sender')
+  assert.equal(sourceProposal.guideTitleKey, 'guide.syncTitle')
+  assert.equal(sourceProposal.guideHintKey, 'sync.hint.proposalSource')
+  assert.deepEqual(states(sourceProposal), ['done', 'done', 'current', 'pending', 'pending'])
+  assert.deepEqual(labels(sourceProposal), ['flow.step.pair', 'flow.step.sendSyncProposal', 'flow.step.syncApproved', 'flow.step.startStandby', 'flow.step.standbyEstablished'])
+
+  const targetProposal = derive({
+    incomingRequests: [{ requestId: 'sync-req', status: 'awaiting_user', plan: syncProposal, receivedAt: '2026-12-30T00:00:00Z' }],
+  })
+  assert.equal(targetProposal.mode, 'sync-proposal-target')
+  assert.equal(targetProposal.role, 'receiver')
+  assert.equal(targetProposal.guideTitleKey, 'guide.syncTitle')
+  assert.equal(targetProposal.guideHintKey, 'sync.hint.proposalTarget')
+  assert.deepEqual(states(targetProposal), ['done', 'done', 'current', 'pending', 'pending'])
+
+  const activeSource = derive({
+    sync: { outgoing: { status: 'synced', target: { name: 'Peer-PC' }, targetDevice: 'Peer-PC', batchSeq: 3, ownershipGeneration: 1 } },
+  })
+  assert.equal(activeSource.mode, 'sync-source')
+  assert.equal(activeSource.lockNoteKey, 'sync.lockSource')
+  assert.equal(activeSource.guideHintKey, 'sync.hint.syncSource')
+  assert.deepEqual(states(activeSource), ['done', 'done', 'done', 'current', 'pending'])
+
+  const activeTarget = derive({
+    sync: { incoming: { status: 'ready', sourceDevice: 'Peer-PC', ownershipGeneration: 1 } },
+  })
+  assert.equal(activeTarget.mode, 'sync-target')
+  assert.equal(activeTarget.lockNoteKey, 'sync.lockTarget')
+  assert.equal(activeTarget.guideHintKey, 'sync.hint.syncTarget')
+  assert.deepEqual(states(activeTarget), ['done', 'done', 'done', 'current', 'pending'])
+
+  const cutSource = derive({
+    sync: { outgoing: { status: 'synced', cutover: { state: 'pending', requestId: 'cut-1', generation: 2 } } },
+  })
+  assert.equal(cutSource.mode, 'cutover-source')
+  assert.equal(cutSource.guideTitleKey, 'guide.cutoverTitle')
+  assert.equal(cutSource.guideHintKey, 'sync.hint.cutoverSource')
+  assert.deepEqual(states(cutSource), ['done', 'done', 'done', 'current', 'pending'])
+
+  const cutSourceFailed = derive({
+    sync: { outgoing: { status: 'dirty', cutover: { state: 'failed', requestId: 'cut-1', generation: 2, lastError: { message: 'verify failed' } } } },
+  })
+  assert.equal(cutSourceFailed.error.key, 'sync.cutover.failedSource')
+  assert.deepEqual(states(cutSourceFailed), ['done', 'done', 'done', 'pending', 'error'])
+
+  const cutTarget = derive({
+    sync: { incoming: { status: 'ready', cutover: { state: 'approved', requestId: 'cut-1', generation: 2 } } },
+  })
+  assert.equal(cutTarget.mode, 'cutover-target')
+  assert.equal(cutTarget.guideHintKey, 'sync.hint.cutoverTarget')
+  assert.deepEqual(states(cutTarget), ['done', 'done', 'done', 'done', 'current'])
+
+  const reverseTarget = derive({
+    sync: { incoming: { status: 'ready', sourceDevice: 'Peer-PC', fenced: true, fenceActive: true, cutoverReceipt: { requestId: 'cut-1', generation: 2, completedAt: '2026-12-30T00:00:00Z' } } },
+  })
+  assert.equal(reverseTarget.mode, 'reverse-target')
+  assert.equal(reverseTarget.guideTitleKey, 'guide.reverseTitle')
+  assert.equal(reverseTarget.roleLabelKey, 'sync.roleTargetFenced')
+  assert.equal(reverseTarget.guideHintKey, 'sync.hint.reverseTarget')
+  assert.deepEqual(states(reverseTarget), ['done', 'done', 'done', 'done', 'current'])
+  assert.match(dicts.en[reverseTarget.roleDescKey], /fenced/i)
+
+  const reverseSource = derive({
+    sync: { outgoing: { status: 'synced', lastSuccessAt: '2026-12-30T00:02:00Z', cutoverReceipt: { requestId: 'cut-1', generation: 2, completedAt: '2026-12-30T00:00:00Z' } } },
+  })
+  assert.equal(reverseSource.mode, 'reverse-source')
+  assert.equal(reverseSource.guideTitleKey, 'guide.reverseTitle')
+  assert.equal(reverseSource.roleLabelKey, 'sync.roleSourceAfterFlip')
+  assert.equal(reverseSource.guideHintKey, 'sync.hint.reverseSource')
+  assert.deepEqual(states(reverseSource), ['done', 'done', 'done', 'done', 'current'])
+  assert.equal(sourceProposal.lockNoteKey, 'sync.lockSource')
+  assert.equal(targetProposal.lockNoteKey, 'sync.lockTarget')
+})
+
+test('Continuous sync allows multiple differently titled workspaces while active pairing controls are consolidated', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /'sync\.proposalHint': '持续同步提议：可批准一个或多个工作区/, 'sync hint explains multi-workspace selection and same-title exclusion')
+  assert.match(source, /const clicked = request\.plan\.workspaces\.find\(candidate => candidate\.workspaceId === workspaceId\)/)
+  assert.match(source, /const clickedTitle = String\(clicked\?\.title \|\| ''\)/)
+  assert.match(source, /checked === true && sameTitle \? false : existing\.included === true/, 'clicking a same-titled workspace preserves other differently titled selections')
+  assert.match(source, /missingSessions: workspaces - workspacesWithSessions/, 'client counts selected workspaces without history')
+  assert.match(source, /sync\.missingSessions/)
+  assert.match(source, /'sync\.workspacesTitle': '此关系中的工作区与路径'/)
+  assert.match(source, /'sync\.multiWorkspaceTitle': '\{count\} 个工作区'/)
+  assert.match(source, /const syncWorkspaces = Array\.isArray\(rel\.workspaces\)/)
+  assert.match(source, /const cutoverSupported = rel\.cutoverSupported !== false/)
+  assert.doesNotMatch(source, /cutoverSupported = rel\.cutoverSupported !== false && !multiWorkspace/, 'multi-workspace relationships can request and approve cutover')
+  assert.match(source, /sync\.cutover\.multiTogether/)
+  assert.match(source, /'sync\.cutover\.multiTogether': '多工作区关系会整体切换/)
+  assert.match(source, /const pairLayoutIntegrated = active \|\| localFlow\.locked \|\| pendingPairings\.length > 0/)
+  assert.match(source, /const listenActionButton = active/)
+  assert.match(source, /pairLayoutIntegrated \? listenActionButton : null/)
+  assert.match(source, /pairLayoutIntegrated \? pendingPairActionButtons : null/)
+  assert.match(source, /integratedPairInfo,/)
+  assert.match(source, /const pairRequestsSection = !pairLayoutIntegrated &&/)
+  assert.match(source, /pairLayoutIntegrated \? null : h\('div', \{ className: 'dsh-lanm-btn-row' \}, listenActionButton\)/, 'idle layout keeps the listener button in the local card')
+  assert.match(source, /pairLayoutIntegrated \? null : listenActionButton/, 'active layout removes the duplicate start button from the local card')
+})
+
+test('Client places the source-snapshot quiesce notice beside the active standby warning', async () => {
+  const { source } = await loadClientFactory()
+  const syncStart = source.indexOf('const syncSection = !syncActive ? null : (() => {')
+  const renderStart = source.indexOf("return h('div', { className: 'dsh-lanm-root'", syncStart)
+  assert.ok(syncStart > 0 && renderStart > syncStart)
+  const sync = source.slice(syncStart, renderStart)
+  assert.match(sync, /const syncQuiesceNotice = quiesce && quiesce\.active/)
+  assert.match(sync, /dsh-lanm-sync-warning-row\$\{syncQuiesceNotice \? ' is-paired' : ''\}/)
+  assert.match(sync, /dsh-lanm-sync-warning[\s\S]{0,900}syncQuiesceNotice\)/, 'the snapshot notice is the second alert in the paired warning row')
+  assert.match(source, /\.dsh-lanm-sync-warning-row\.is-paired \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/, 'the active standby warning and snapshot notice sit side by side')
+  assert.match(source, /\.dsh-lanm-sync-warning-row > \.dsh-lanm-alert \{ margin-top: 0; \}/, 'both alerts align at the same indent inside the row')
+  const render = source.slice(renderStart)
+  assert.match(render, /quiesce && quiesce\.active && !syncActive \?/, 'one-shot snapshots keep the fallback notice at the top, without duplicating it during standby')
+  assert.equal((render.match(/t\('jobs\.quiesceTitle'\)/g) || []).length, 1)
+})
+
+test('Client polls a light state, reuses cached inventory, and pauses polling while the panel is hidden', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /let cachedInventory = null/)
+  assert.match(source, /state: options => call\('state', \{ options: options \|\| \{\} \}\)/, 'state options use the gateway parameter name')
+  assert.match(source, /includeInventory: false,\s*inventoryFinishedAt: cachedInventory\?\.finishedAt \?\? null,/)
+  assert.match(source, /if \(next\.inventory === undefined\) next\.inventory = cachedInventory\s*else cachedInventory = next\.inventory \?\? null/)
+  assert.equal(/await api\.state\(\)/.test(source), false, 'routine polling no longer retransmits the full inventory')
+  assert.match(source, /new IntersectionObserver\(entries =>/)
+  assert.match(source, /if \(nextVisible === visible\) return/)
+  assert.match(source, /if \(!cancelled && visible\) timer = setTimeout\(poll, 1000\)/)
+})
+
+test('Client highlights the sync summary, never-synced state and current batch, and shows the plugin version', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /className: 'dsh-lanm-sync-summary', role: 'status'/)
+  assert.match(source, /dsh-lanm-sync-summary-item is-counts[\s\S]{0,180}sync\.counts/)
+  assert.match(source, /dsh-lanm-sync-summary-item \$\{rel\.lastSuccessAt \? 'is-success' : 'is-never'\}/)
+  assert.match(source, /dsh-lanm-sync-summary-item is-progress[\s\S]{0,80}progressText/)
+  assert.match(source, /\.dsh-lanm-sync-summary-item\.is-never \{[^}]*state-warn-primary/)
+  assert.match(source, /\.dsh-lanm-sync-summary-item\.is-progress \{[^}]*brand-primary/)
+  assert.match(source, /\.dsh-lanm-plugin-version \{[^}]*font-size: 12px/)
+  assert.match(source, /data\.pluginVersion \? h\('span', \{ className: 'dsh-lanm-plugin-version' \}, `v\$\{data\.pluginVersion\}`\) : null/)
+})
+
+test('Client lists matched source and target details beside the remove control and requires explicit confirmation', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /const \[removeConfirmSyncId, setRemoveConfirmSyncId\] = useState\(''\)/)
+  assert.match(source, /className: 'dsh-lanm-remove-zone'/)
+  assert.match(source, /sync\.removeZone\.title/)
+  assert.match(source, /sync\.removeZone\.meta[\s\S]{0,260}sync\.ownershipValue/)
+  assert.match(source, /dsh-lanm-remove-node is-source[\s\S]{0,320}workspace\.sourceTitle[\s\S]{0,160}sourceDeviceName[\s\S]{0,120}workspace\.sourceRoot/)
+  assert.match(source, /dsh-lanm-remove-node is-target[\s\S]{0,320}workspace\.targetTitle[\s\S]{0,160}targetDeviceName[\s\S]{0,120}workspace\.targetRoot/)
+  assert.match(source, /sync\.removeZone\.sessions[\s\S]{0,60}workspace\.sessionCount/)
+  assert.match(source, /sync\.removeZone\.unmapped/)
+  assert.match(source, /sync\.removeZone\.noteScope/)
+  assert.match(source, /sync\.removeZone\.noteNoRetry/)
+  assert.match(source, /onClick: \(\) => setRemoveConfirmSyncId\(rel\.syncId\)/)
+  assert.equal(/onClick: \(\) => runAction\(`syncRemove:\$\{rel\.syncId\}`, \(\) => api\.removeSync\(rel\.syncId\)[\s\S]{0,80}t\('sync\.remove'\)/.test(source), false, 'the remove button no longer deletes on first click')
+  assert.match(source, /removeConfirmSyncId === rel\.syncId\s*\?\s*h\('div', \{ className: 'dsh-lanm-remove-confirm', role: 'alert' \}/)
+  assert.match(source, /setRemoveConfirmSyncId\(''\)[\s\S]{0,140}t\('sync\.removeZone\.cancel'\)/)
+  assert.match(source, /runAction\(`syncRemove:\$\{rel\.syncId\}`, \(\) => api\.removeSync\(rel\.syncId\), 'notice\.syncRemoved', \(\) => setRemoveConfirmSyncId\(''\)\)/)
+})
+
+test('Client shows local and pairing hardware binding hashes and warns when the hardware UUID changes', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /'local\.hardware': 'Hardware binding \(SHA-256\)'/)
+  assert.match(source, /'local\.hardware': '硬件序列绑定（SHA-256）'/)
+  assert.match(source, /t\('local\.hardware'\)[\s\S]{0,220}data\.device\.hardwareId/)
+  assert.match(source, /data\.device\.hardwareChanged \? h\('p', \{ className: 'dsh-lanm-hardware-warn' \}/)
+  assert.match(source, /t\('pendingPairs\.hardware'\)[\s\S]{0,220}pair\.peer\.device\.hardwareId/)
+  assert.match(source, /\.dsh-lanm-hardware-warn \{[^}]*state-warn-primary/)
+  assert.match(source, /t\('local\.hardwareChanged'\)/)
+})
+
+test('Client labels sync errors with their time and never lets one stuck state poll stop refresh', async () => {
+  const { source } = await loadClientFactory()
+  assert.match(source, /'sync\.lastError': 'Sync error \{code\} · \{time\}: \{message\}'/)
+  assert.match(source, /'sync\.lastError': '同步错误 \{code\}（\{time\}）：\{message\}'/)
+  assert.match(source, /time: rel\.lastError\.at \? formatDateTime\(rel\.lastError\.at\) : ''/)
+  assert.match(source, /Promise\.race\(\[\s*api\.state\(\{/)
+  assert.match(source, /setTimeout\(\(\) => resolve\(null\), 8000\)/)
+  assert.match(source, /if \(timeoutId !== null\) \{ clearTimeout\(timeoutId\); timeoutId = null \}/)
+  assert.match(source, /if \(next === null\) return/)
 })

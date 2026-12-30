@@ -23,6 +23,8 @@ import {
   publishSessionProjection,
   summarizeSessionEvents,
 } from '../lib/session-publish.js'
+import { appendEventsToLiveSession } from '../lib/session-append.js'
+import { SessionRestoreTransaction } from '../lib/session-restore.js'
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function waitFor(read, done, label, timeoutMs = 60_000) {
@@ -641,4 +643,189 @@ test('Phase 1 session migration: explicit approval, new IDs/paths, attachments, 
   assert.equal(secondReturned.result.overwrittenFiles, 0)
   assert.equal(sourceSessions.get(sourceRootId).events.length, originalRootEventCount + 1)
   assert.equal(await readFile(join(sourceRoot, 'second-report.md'), 'utf8'), 'only this file changed\n')
+})
+
+test('live append preserves ignorable plugin records between ordinary batches', () => {
+  const live = {
+    log: [],
+    append(inputs) {
+      return inputs.map(([type, data, surface]) => {
+        const event = { type, seq: this.log.length, time: 1000 + this.log.length, data, ...(surface ?? {}) }
+        this.log.push(event)
+        return event
+      })
+    },
+    eventAt(seq) { return this.log[seq] },
+  }
+  const appendPluginRecord = (session, type, data) => {
+    const event = {
+      type, seq: session.log.length, time: 2000 + session.log.length,
+      data: structuredClone(data), ignorable: true,
+    }
+    session.log.push(event)
+    return event.seq
+  }
+  const events = [
+    { type: 'user/message', seq: 0, time: 1, data: { role: 'user', id: 'before' } },
+    { type: 'plugin:timeline/request', seq: 1, time: 2, data: { id: 'r1' }, ignorable: true },
+    { type: 'plugin:timeline/report', seq: 2, time: 3, data: { id: 'r2' }, ignorable: true },
+    {
+      type: 'assistant/message', seq: 3, time: 4, data: { role: 'assistant', id: 'after' },
+      surfaceOp: 'append', sourceEventSeqs: [0],
+    },
+  ]
+  const actual = appendEventsToLiveSession(live, events, appendPluginRecord)
+  assert.equal(live.log.length, 4)
+  assert.deepEqual(live.log.map(event => event.seq), [0, 1, 2, 3])
+  assert.equal(live.log[1].type, 'plugin:timeline/request')
+  assert.equal(live.log[1].ignorable, true)
+  assert.equal(live.log[2].ignorable, true)
+  assert.equal(live.log[3].surfaceOp, 'append')
+  assert.deepEqual(live.log[3].sourceEventSeqs, [0])
+  assert.equal(actual.length, 4)
+  assert.equal(actual[1], live.log[1], 'the returned baseline events are the committed plugin record')
+  assert.equal(actual[1].ignorable, true)
+  assert.equal(actual[3], live.log[3])
+  assert.equal('ignorable' in actual[3], false)
+  assert.throws(
+    () => appendEventsToLiveSession({
+      log: [],
+      append() { return [] },
+      eventAt() { return undefined },
+    }, [events[1]], null),
+    error => error.code === 'session_plugin_record_unavailable',
+  )
+
+  // Capability must be checked before any ordinary batch is committed.
+  const preflightLive = {
+    log: [],
+    append(inputs) {
+      return inputs.map(([type, data]) => {
+        const event = { type, seq: this.log.length, time: 1000, data }
+        this.log.push(event)
+        return event
+      })
+    },
+    eventAt(seq) { return this.log[seq] },
+  }
+  assert.throws(
+    () => appendEventsToLiveSession(preflightLive, [events[0], events[1]], null),
+    error => error.code === 'session_plugin_record_unavailable' && error.livePartialCommit !== true,
+  )
+  assert.equal(preflightLive.log.length, 0, 'no ordinary event was committed before the plugin-record capability check')
+
+  const partialLive = {
+    log: [],
+    append(inputs) {
+      return inputs.map(([type, data]) => {
+        const event = { type, seq: this.log.length, time: 1000, data }
+        this.log.push(event)
+        return event
+      })
+    },
+    eventAt(seq) { return this.log[seq] },
+  }
+  assert.throws(
+    () => appendEventsToLiveSession(partialLive, events, () => { throw new Error('plugin record rejected') }),
+    error => error.livePartialCommit === true,
+  )
+  assert.equal(partialLive.log.length, 1, 'the ordinary batch was committed before the plugin record failure')
+})
+
+test('session restore appends cold target sessions before the single live session', async () => {
+  const calls = []
+  const packageFor = (id, seq) => ({
+    action: 'append',
+    header: { id, version: 4 },
+    record: { sourceSessionId: `source-${id}`, workspaceId: 'ws-test', root: true },
+    root: true,
+    originalEvents: [],
+    appendSuffix: [{ type: 'user/message', seq, time: 1, data: { role: 'user' } }],
+    localBaselineEvents: 1,
+    markerPositions: [],
+  })
+  const target = {
+    home: 'C:\\virtual-home',
+    async isSessionLive(id) { return id === 'session-live-target' },
+    async checkpointSession(id) { return { id } },
+    async appendSession(id, events) { calls.push(id); return structuredClone(events) },
+    async discardSessionCheckpoint() {},
+  }
+  const transaction = new SessionRestoreTransaction({
+    target,
+    packages: [
+      packageFor('session-live-target', 0),
+      packageFor('session-cold-target', 0),
+    ],
+    idMap: new Map(),
+    workspaceGroups: [],
+    attachments: [],
+  })
+  const result = await transaction.apply()
+  assert.deepEqual(calls, ['session-cold-target', 'session-live-target'])
+  assert.equal(result.updatedSessions, 2)
+})
+
+test('session restore refuses a batch with multiple live target append sessions before mutating any', async () => {
+  let appends = 0
+  const target = {
+    home: 'C:\\virtual-home',
+    async isSessionLive() { return true },
+    async checkpointSession(id) { return { id } },
+    async appendSession() { appends += 1; return [] },
+    async discardSessionCheckpoint() {},
+  }
+  const packageFor = id => ({
+    action: 'append',
+    header: { id, version: 4 },
+    record: { sourceSessionId: `source-${id}`, workspaceId: 'ws-test', root: true },
+    root: true,
+    originalEvents: [],
+    appendSuffix: [{ type: 'user/message', seq: 0, time: 1, data: { role: 'user' } }],
+    localBaselineEvents: 1,
+    markerPositions: [],
+  })
+  const transaction = new SessionRestoreTransaction({
+    target,
+    packages: [packageFor('session-live-a'), packageFor('session-live-b')],
+    idMap: new Map(),
+    workspaceGroups: [],
+    attachments: [],
+  })
+  await assert.rejects(transaction.apply(), error => error.code === 'sync_target_multiple_live_sessions')
+  assert.equal(appends, 0)
+})
+
+test('session restore rolls back an earlier archive change when a later archive fails', async () => {
+  const archived = new Set()
+  const calls = []
+  const target = {
+    home: 'C:\\virtual-home',
+    async getArchivedSessionIds() { return [...archived] },
+    async setSessionArchived(id, value) {
+      calls.push([id, value])
+      if (id === 'session-archive-b' && value === true) {
+        throw Object.assign(new Error('archive failed'), { code: 'session_archive_update_failed' })
+      }
+      if (value) archived.add(id)
+      else archived.delete(id)
+    },
+  }
+  const transaction = new SessionRestoreTransaction({
+    target,
+    packages: [],
+    idMap: new Map(),
+    workspaceGroups: [],
+    attachments: [],
+    archiveEntries: [
+      { targetSessionId: 'session-archive-a', sourceSessionId: 'source-a', archived: true },
+      { targetSessionId: 'session-archive-b', sourceSessionId: 'source-b', archived: true },
+    ],
+  })
+  await assert.rejects(transaction.apply(), error => error.code === 'session_archive_update_failed')
+  assert.equal(archived.has('session-archive-a'), true)
+  const errors = await transaction.rollback()
+  assert.deepEqual(errors, [])
+  assert.equal(archived.has('session-archive-a'), false, 'the earlier archive is undone by rollback')
+  assert.deepEqual(calls, [['session-archive-a', true], ['session-archive-b', true], ['session-archive-a', false]])
 })

@@ -158,15 +158,15 @@ dsh-lan-migration/v1/transfer-chunk|<pairingId>|<migrationId>|<blobId>|<offset>
 - `applyToTargets()` 预检（所有目标任何写入之前）：
   - 目标根为绝对非根路径，且与插件数据目录、其它目标根不重叠；
   - 目标已有目录不得是符号链接/非目录；普通文件的目标路径若已存在必须是普通文件；
-  - 每个 Git 仓库目标路径必须不存在（任何已有仓库/占位都拒绝，Phase 1 不覆盖已有 Git 仓库）；
+  - 一次性迁移/回传的 Git 仓库目标路径必须不存在（任何已有仓库/占位都拒绝）；持续同步（`workspace.sync`）允许目标已有普通 Git 仓库目录，但该目录必须含 `.git`，非 Git 目录、符号链接或文件仍拒绝；
   - 普通文件路径不能与 Git 仓库目标路径重叠；目录/仓库路径不能相交错误。
-- 备份：先遍历所有将被覆盖的普通文件，复制到 `dataDir/backups/<jobId>-<time>/files/...`，保留 mode/mtime，写 `backup-manifest.json`。备份阶段失败时不改目标。
+- 备份：先遍历所有将被覆盖的普通文件，复制到 `dataDir/backups/<jobId>-<time>/files/...`，保留 mode/mtime；持续同步批次还会把将被替换或删除的已有 Git 仓库整体复制到备份目录的 `repos/ws-xxx/<repoPath>`，写 `backup-manifest.json` 的 `replacedRepositories`。备份阶段失败时不改目标。
 - 应用：
   - 逐级创建目标目录并记录新建目录；
-  - 普通文件从 staging 复制到目标同目录随机 `.lanm-*.tmp`，设置元数据，再 `rename` 替换；记录新文件或覆盖备份映射；
-  - Git 仓库从 staging 树 `fs.cp` 到目标路径（目标必须不存在），记录新仓库路径；
+  - 普通文件从 staging 复制到目标同目录随机 `.lanm-*.tmp`，设置元数据，再 `rename` 替换；记录新文件或覆盖备份映射；0.12.3 起 Windows 上若目标已存在且带只读属性，会临时清除只读位后再 `rename`，替换失败则恢复原权限；
+  - Git 仓库从 staging 树 `fs.cp` 到目标路径；一次性迁移/回传要求目标不存在；持续同步若目标已有 Git 仓库，先按备份记录删除并用新仓库替换，否则按新建仓库处理；
   - 已完成文件/仓库保持本地独有文件不变。
-- 应用阶段任何错误：逆序恢复已覆盖文件（从备份复制并回元数据）、删除新建文件、删除新建 Git 仓库、移除新建空目录。返回 `{status:'failed',code,message,rollback:'succeeded'|'failed',rollbackErrors?,backupDir,appliedBeforeFailure}`。备份始终保留。
+- 应用阶段任何错误：逆序恢复已覆盖文件（从备份复制并回元数据；Windows 上目标若为只读先临时清除只读位，失败时恢复）、删除新建文件、删除新建 Git 仓库、从备份恢复被替换/删除的旧 Git 仓库、移除新建空目录。返回 `{status:'failed',code,message,rollback:'succeeded'|'failed',rollbackErrors?,backupDir,appliedBeforeFailure}`。备份始终保留。
 - 目标根路径的盘符必须存在且目标端可写；路径仅通过字符串校验但盘符缺失时，会在实际创建目录阶段以 `ENOENT` 失败，此时 `appliedBeforeFailure` 为 0，不写入业务文件。字符串路径校验不替代真实磁盘可用性验证。
 - 成功结果写入 `transfers/<jobId>/restore-result.json`，并返回 `{status:'done',applied:{workspaces,files,gitRepositories,bytes},backupDir,overwrittenFiles}`。
 
@@ -193,6 +193,7 @@ dsh-lan-migration/v1/transfer-chunk|<pairingId>|<migrationId>|<blobId>|<offset>
 - 目录指示（0.7.6）：`getUiState().paths` 暴露 `dataDir`、`snapshotsDir`、`transfersDir`；`_publicTransfer()` 为出站任务附加 `snapshotDir`（默认 `<dataDir>/snapshots/<jobId>`）、为入站任务附加 `receiveDir`（`<dataDir>/transfers/<jobId>`）。客户端在接收端工作区卡片显示“快照生成目录（发送端本机）”和“快照接收目录 · 本机目标路径”，并将标签文本与路径值分别用 `dsh-lanm-dir-label`（胶囊底色/边框）和 `dsh-lanm-dir-value`（强调色）常驻高亮；发送端请求卡片新增逐工作区的目录摘要（快照生成目录、快照接收目录或“尚未填写”），本机卡片显示暂存根目录，任务卡片显示实际快照/接收暂存目录。接收端目标路径输入框仍可编辑。
 - 可选大目录清单校验修复（0.7.7）：`_validateTransferManifest()` 构造 `allowedTop` 时原来连续执行 `entry.optional === true && !selectedOptionals.has(...)` 与 `defaultSelected === false` 两个跳过条件，导致可选大目录即使被目标端用户勾选仍被排除。现改为与 `snapshot.js` 一致的分支：可选条目仅在已选中时加入，非可选条目仅在 `defaultSelected !== false` 时加入。新增 `service.test.mjs` 用例验证显式选中的可选目录可通过校验，未选中的 `defaultSelected:false` 条目仍被拒绝；并用真实失败清单（6 个工作区、2,868 个 blob、2,729,630,406 字节，选中 `opt-in-dir-a`/`opt-in-dir-b`）完整通过修复后的 `_validateTransferManifest()`。
 - 可选暂存根目录（0.7.7）：`MigrationService` 新增可配置的 `snapshotsRoot` 与 `transfersRoot`（构造参数或 `setStorageRoots({ snapshotsRoot, transfersRoot })`），默认 `<dataDir>/snapshots` 与 `<dataDir>/transfers`，设置持久化到 `<dataDir>/storage-roots.json`（临时文件 + rename），重启加载。输入为空/null 会恢复对应默认；必须为绝对非根路径、不能等于插件数据目录本身；两个根不能相同或互相包含；保存时创建目录并写入/删除探针文件验证可写。快照根位于任一待快照工作区目录内时在 `startMigration`/`retryMigration` 与快照执行前拒绝（`snapshot_root_inside_source`），并可通过同一已批准请求重试；接收暂存根位于任一目标恢复目录内时在新建入站任务前拒绝（`transfer_root_inside_target`，409）。`snapshot.js:createSnapshot` 新增 `snapshotsRoot` 参数并保留 `dataDir` 兼容回退；`_runOutgoingJob` 传入配置值；`_httpTransferBegin` 以 `<transfersRoot>/<jobId>` 创建入站暂存目录；`_publicTransfer` 的 `snapshotDir`/`receiveDir` 与新根一致。`getUiState().paths` 增加 `defaultSnapshotsDir`/`defaultTransfersDir`。客户端本机卡片新增两个可编辑输入框与“保存暂存目录”按钮（留空保存恢复默认，提示仅新任务生效），API 新增 `setStorageRoots`。`migration.test.mjs` 用自定义两个根跑完整迁移并验证任务目录；`service.test.mjs` 验证持久化、重启加载、非法/重叠设置拒绝、资源目录保护与恢复默认。
+- 目录浏览与热备备份保留（0.11.4）：`storage-roots.json` 增加 `syncBackupRetention`（整数 1–100，默认 10），`setStorageRoots` 可只保存保留数量（不改根）；`getUiState().paths` 增加 `backupsDir`/`syncDir`/`syncBackupRetention`/`defaultSyncBackupRetention`。Host `openDirectory(kind)` 仅按白名单打开 `data`/`backups`/`snapshots`/`transfers` 四个本机目录，调用系统文件管理器，并通过浏览器 RPC `openDirectory` 暴露；不接收任意路径。`ContinuousSyncManager.pruneBackups()` 只清理名称匹配 `sync-<批次>-<毫秒时间戳>` 的直接备份目录，保留最新 N 个，不触碰 UUID 命名的一次性迁移/回传备份；目标端批次结束后在后台触发，正在应用时跳过，插件启动与保存设置也会触发。见 `docs/M1_WARM_STANDBY.md`。
 - 恢复后会话即时可见与标题回填（0.7.8）：`lib/session-publish.js` 新增。会话由插件直接写入 `sessionPersistence`，不会触发 DSH 的 `session/created`；冷会话列表只从投影缓存读取 `title`/`sessionListMetadata`，所以恢复后需要重启才能看到列表项且标题为“未命名”。恢复事务 `SessionRestoreTransaction.apply()` 在新建会话、挂接工作区等全部成功后，对每个新建会话调用 `target.publishRestoredSession()`：从 `session/title`、`turn/start`、`user/message` 事件折叠标题、blank 与 lastPromptAt，使用 `sessionProjectionCache.write()` 写入 `title` 与 `sessionListMetadata` 投影行（stateVersion 均为 1，行 seq 为最后事件 seq），然后 `ctx.emit('api-session/added', summary)` 推送包含 `projections.kind:'cached'` 的摘要。`index.js` 的 `createSession` 返回 `handle.inheritedEventCount` 供缓存身份使用；新增 `publishRestoredSession` 桥接方法。插件加载时还会调用 `backfillSessionProjections()`，对没有投影缓存的冷会话按 2000 条事件切片读取日志并补写缓存/推送摘要（跳过 live 会话与已有缓存的会话，避免覆盖）；因此升级重启后的既有恢复会话也能获得正确标题。发布/缓存为 best-effort，失败不影响已完成的迁移事务。新增 `sessions.test.mjs` 用例覆盖摘要折叠、缓存行、事件发布、分批回填、已有缓存跳过与缺失缓存服务降级；恢复桥接测试断言迁移成功后发布每个新建会话。
 - 开源发布准备（0.8.0）：插件面板顶部在标题下、流程卡前常驻显示 `sessionNotice` 说明：历史会话从原终端迁移并恢复到新环境，目标端重新生成会话 ID 并重映射工作目录/结构化路径；DSH 提示词/模型等缓存不随会话复制，缓存命中率会变化，首次续聊可能更慢。新增 `PROGRESS.md`、MIT `LICENSE`、README 安全/脱敏与许可证章节，以及官方 “powered by dsh” 徽章。文档与测试完成脱敏：用户名/主机名/IP/真实工作区名/会话与任务 UUID/哈希/指纹/真实会话标题已替换为占位符或示例值；测试继续使用合成数据。自动化 53 项通过，链接检查通过。
 - 传输提速与任务指标（0.9.0）：`protocol.js` 新增 `sealBytes`/`openBytes`/`BINARY_SEAL_OVERHEAD`；`_uploadManifestAndBlobs` 以二进制密文发送分块（AAD 追加分块 SHA-256，请求头为 `x-dsh-protocol` 与 `x-dsh-chunk-sha256`），`_httpTransferChunk` 依据 `content-type` 同时支持二进制与旧 JSON 分块。默认 `chunkBytes` 为 1 MiB；`MigrationService` 为每个任务创建 `metrics`：`phases` 记录 `snapshotMs`/`uploadMs`/`completeMs`（发送端）或 `receivingMs`/`verifyMs`/`materializeMs`/`applyMs`（目标端），`upload`/`receive` 记录字节数、分块数、平均/最大块耗时、失败重试、续传跳过字节和 MiB/s 吞吐；目标端 `result.metrics` 随完成确认回传给发送端。`client.js` 在任务卡片显示耗时、速度、分块数和重试次数；中英文文案与测试同步更新，全量 54 项通过。
@@ -211,7 +212,7 @@ dsh-lan-migration/v1/transfer-chunk|<pairingId>|<migrationId>|<blobId>|<offset>
 - 仅支持工作区内嵌套 Git 工作树；不支持工作区根级 Git 仓库、子模块、空仓库、Git LFS 特殊对象、worktree 独立 gitdir 等高级形态（部分会被明确拒绝，部分按普通 clone 语义处理）。
 - 不保留 Git index 的暂存/未暂存区分：暂存与未暂存改动合并成一个工作树 patch，恢复后为工作树改动；分支、标签、HEAD、remote URL 保留。
 - 不保留忽略文件、构建产物（除非已被 Git 跟踪并包含在历史 bundle 中）、符号链接、ACL/ADS/创建时间等；普通文件的 mode 仅按 chmod 尽力保留。
-- 目标端已有 Git 仓库直接拒绝；目标端普通文件覆盖前有备份，但 Phase 1 没有“从备份一键回滚”的界面/API，需要人工按 backup-manifest 恢复。
+- 一次性迁移/回传目标端已有 Git 仓库直接拒绝；0.12.1 起持续同步会在先备份旧仓库后替换目标 Git 仓库。目标端普通文件与持续同步的旧仓库都在覆盖前备份，但没有“从备份一键回滚”的界面/API，需要人工按 backup-manifest 恢复。
 - 每个发起端同时只运行一个出站迁移；一个工作区的 DSH 环境若有多目录资源则拒绝。
 - 插件级冻结不是操作系统级冻结；严格“停源 DSH + 独立 bootstrap”模式不在本阶段。
 

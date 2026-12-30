@@ -6,7 +6,7 @@
 
 | 工作区 | 路径 | 文件数 | 物理体积 | 默认选择之外/主要体积 |
 |---|---|---:|---:|---|
-| default-workspace | `D:\Documents\deepseek-harness\default-workspace` | 16,850 | 6,843.4 MiB | zip/apk/dex/jar/class、缓存与大型可选目录 |
+| default-workspace | `x:\default-workspace` | 16,850 | 6,843.4 MiB | zip/apk/dex/jar/class、缓存与大型可选目录 |
 | 示例工作区D | `F:\workspace-d` | 49,420 | 17,806.8 MiB | 可选 `_work` 中的 ML 模型、Python 虚拟环境、wheel；默认计划约 1.27 GiB |
 | 示例工作区A | `F:\workspace-a` | 9 | <0.1 MiB | 全部为 Markdown/CSV 文本 |
 | 示例工作区B | `F:\workspace-b` | 43 | 0.2 MiB | Markdown/CSV/Python 文本与少量 pyc |

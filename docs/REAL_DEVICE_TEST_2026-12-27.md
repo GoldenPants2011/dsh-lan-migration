@@ -178,12 +178,12 @@
   - 未变的 `remote-deliverable.md` 不在文件清单中，没有重传；
   - `shared-notes.md` 实际应用 146 字节，`overwrittenFiles=1`，备份目录 `%USERPROFILE%\.dsh\lan-migration\backups\<id>-1798332049967`。
 - 备份文件为旧版 74 字节，内容仍是“这是本机迁移前的内容，版本一”；`G:\migration-test\shared-notes.md` 已替换成版本二全文：“这是远端会话更新后的内容，版本二。请回传覆盖本机旧文档，并继续保留本机原会话。”
-- 两条绑定会话结果均为 `action=append`，没有创建任何新分支：远端原会话 `session-<id>…` 回写本机原 `session-<id>…`，远端历史分支 `session-<id>…` 对应本机已有分支 `session-<id>…`。工作区复用原 `5c420596-…`。
+- 两条绑定会话结果均为 `action=append`，没有创建任何新分支：远端原会话 `session-<id>…` 回写本机原 `session-<id>…`，远端历史分支 `session-<id>…` 对应本机已有分支 `session-<id>…`。工作区复用原 `<workspace-id>-…`。
 - 原 `session-<id>…` 的持久化事件从迁移基线 24 条增长到 65 条（包含远端新增用户消息、助手回复、工具调用/结果与 `deliverables/presented`）；DSH 随后自动补标题请求与 `session/title`，文件最终 68 条。整个过程未发生额外自动模型回合。
 
 ### 原会话与本机文档继续可用
 
-- 本机侧栏中原会话标题更新为“更新共享文档为版本二”，未新建分支。打开原会话，可直接看到远端追加的用户指令“请把 D:\return-test\shared-notes.md 覆写为版本二……”和助手交付回复，以及同名 `shared-notes.md` 交付卡片；无需重启等待新分支加载。
+- 本机侧栏中原会话标题更新为示例标题“<test-session-title>”，未新建分支。打开原会话，可直接看到远端追加的测试用户消息（`<test-user-message>`）和助手交付回复，以及同名 `shared-notes.md` 交付卡片；无需重启等待新分支加载。
 - 点击更新后的 `shared-notes.md` 卡片，右侧栏打开 `G:\migration-test\shared-notes.md` 的 Markdown 标签页并显示版本二标题与正文。由同一原会话、原工作区直接继续工作。
 
 ## 追加：0.6.0 小文件打包与长路径实机验证（2026-12-27）

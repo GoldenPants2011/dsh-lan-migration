@@ -222,3 +222,94 @@ test('forward restore persists lineage on source and a return receipt on target'
   assert.equal(bound.returnSync.originalRootPath, 'F:\\示例工作区A')
   assert.equal(bound.returnSync.sessions[0].baselineEvents, 7)
 })
+
+test('return binding drops receipt session mappings whose replica session left the workspace history', () => {
+  const replicaRoot = 'F:\\Replica Workspace'
+  const receipt = {
+    version: 1,
+    lineageId,
+    workspaces: [{
+      targetWorkspaceId: 'ws-replica',
+      targetRootPath: replicaRoot,
+      originalWorkspaceId: 'ws-original',
+      originalRootPath: 'F:\\Original Workspace',
+      files: [],
+    }],
+    sessions: [
+      { replicaSessionId: 'session-alive', originalSessionId: 'session-original-a', remoteBaselineEvents: 2, remoteEventsHash: sha('alive') },
+      { replicaSessionId: 'session-gone', originalSessionId: 'session-original-b', remoteBaselineEvents: 4, remoteEventsHash: sha('gone') },
+    ],
+  }
+  const bindingFor = descriptor => MigrationService.prototype._returnBindingFor.call({}, descriptor, [receipt])
+  const withHistory = bindingFor({
+    id: 'ws-replica',
+    directories: [{ path: replicaRoot }],
+    history: { sessions: [{ id: 'session-alive' }] },
+  })
+  assert.deepEqual(withHistory.sessions.map(item => item.sourceSessionId), ['session-alive'])
+  assert.equal(withHistory.sessions[0].baselineEvents, 2)
+  assert.equal(withHistory.sessions[0].originalSessionId, 'session-original-a')
+  // Without history metadata the old mapping set is preserved.
+  const withoutHistory = bindingFor({ id: 'ws-replica', directories: [{ path: replicaRoot }] })
+  assert.deepEqual(withoutHistory.sessions.map(item => item.sourceSessionId), ['session-alive', 'session-gone'])
+})
+
+test('file-only and partial return batches keep receipt session mappings that this batch did not carry', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-receipt-merge-'))
+  const dataDir = join(root, 'lan-migration')
+  const service = new MigrationService({ registry: { list: () => [] }, discoveryPort: 0, dataDir })
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }) })
+  await mkdir(join(dataDir, 'receipts'), { recursive: true })
+  const receiptPath = join(dataDir, 'receipts', `${lineageId}.json`)
+  await writeFile(receiptPath, JSON.stringify({
+    version: 1,
+    lineageId,
+    workspaces: [{
+      targetWorkspaceId: 'ws-replica', targetRootPath: join(root, 'replica'),
+      originalWorkspaceId: 'ws-original', originalRootPath: join(root, 'original'), files: [],
+    }],
+    sessions: [
+      { replicaSessionId: 'session-remote-a', originalSessionId: 'session-original-a', remoteBaselineEvents: 5, remoteEventsHash: sha('a'), root: true },
+      { replicaSessionId: 'session-remote-b', originalSessionId: 'session-original-b', remoteBaselineEvents: 9, remoteEventsHash: sha('b'), root: true },
+    ],
+  }, null, 2))
+  const manifestFor = sessions => ({
+    workspaces: [{
+      workspaceId: 'ws-replica',
+      returnSync: { version: 1, lineageId, originalWorkspaceId: 'ws-original' },
+      returnBaselineFiles: [{ path: 'report.md', size: 1, sha256: sha('report') }],
+      sessions,
+    }],
+  })
+  const readReceipt = async () => JSON.parse(await readFile(receiptPath, 'utf8'))
+
+  await service._updateReceiptAfterReturn(
+    { manifest: manifestFor([]) },
+    { status: 'done', sessionMigration: { sessions: [], workspaces: [] } },
+  )
+  let receipt = await readReceipt()
+  assert.deepEqual(receipt.sessions.map(item => item.replicaSessionId), ['session-remote-a', 'session-remote-b'])
+  assert.equal(receipt.sessions[0].remoteBaselineEvents, 5)
+  assert.equal(receipt.sessions[1].remoteBaselineEvents, 9)
+  assert.equal(receipt.workspaces[0].files[0].path, 'report.md')
+
+  await service._updateReceiptAfterReturn(
+    { manifest: manifestFor([{
+      sourceSessionId: 'session-remote-a', events: 8, sourceEventsHash: sha('a2'), root: true,
+    }]) },
+    {
+      status: 'done',
+      sessionMigration: {
+        sessions: [{ sourceSessionId: 'session-remote-a', targetSessionId: 'session-local-copy-a' }],
+        workspaces: [],
+      },
+    },
+  )
+  receipt = await readReceipt()
+  assert.deepEqual(receipt.sessions.map(item => item.replicaSessionId), ['session-remote-a', 'session-remote-b'])
+  assert.equal(receipt.sessions[0].remoteBaselineEvents, 8)
+  assert.equal(receipt.sessions[0].remoteEventsHash, sha('a2'))
+  assert.equal(receipt.sessions[0].localMirrorSessionId, 'session-local-copy-a')
+  assert.equal(receipt.sessions[1].remoteBaselineEvents, 9)
+  assert.equal(receipt.sessions[1].remoteEventsHash, sha('b'))
+})

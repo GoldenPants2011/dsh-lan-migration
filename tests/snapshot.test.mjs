@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, stat, copyFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, stat, copyFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { scanWorkspaces, buildPlanFromInventory } from '../lib/inventory.js'
@@ -155,6 +155,10 @@ test('snapshot captures regular files, optional _work, and Git bundle/patch/untr
   // Target has one older file to overwrite and one local-only file that must survive.
   await put(targetRoot, 'README.md', 'old local readme\n')
   await put(targetRoot, 'src/local-target-only.txt', 'keep local extra\n')
+  // Windows rejects rename over a read-only destination (EPERM). Git object
+  // files copied into a workspace are commonly read-only, so replacing such a
+  // target file must still work.
+  await chmod(join(targetRoot, 'README.md'), 0o444)
 
   const treeDir = join(root, 'materialized')
   await materializeTree({ manifest, blobsDir: snapshot.blobsDir, treeDir })
@@ -198,6 +202,7 @@ test('snapshot captures regular files, optional _work, and Git bundle/patch/untr
   await put(rollbackTarget, 'src/local-target-only.txt', 'keep local before failure\n')
   const rollbackManifest = structuredClone(manifest)
   rollbackManifest.workspaces[0].targetRootPath = rollbackTarget
+  rollbackManifest.workspaces[0].regularFiles.find(file => file.path === 'README.md').mode = 0o444
   const failing = await applyToTargets({
     manifest: rollbackManifest, treeDir, dataDir, jobId: 'rollback-0001', now: () => Date.UTC(2026, 11, 27, 2),
     hooks: {
@@ -247,6 +252,34 @@ test('snapshot refuses Git repositories tracking sensitive paths and workspace-r
   await assert.rejects(
     createSnapshot({ plan: sensitivePlan, decision: sensitiveDecision, dataDir }),
     error => error.code === 'git_tracked_sensitive',
+  )
+
+  // A secret committed once and later removed from the index is still carried
+  // by the --all bundle; the history scan must reject it before bundling.
+  const historyWorkspace = join(root, 'history-sensitive-workspace')
+  const historyRepo = join(historyWorkspace, 'repo')
+  await mkdir(historyRepo, { recursive: true })
+  await git(historyRepo, 'init')
+  await git(historyRepo, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+  await git(historyRepo, 'config', 'user.name', 'LAN Migration Test')
+  await git(historyRepo, 'config', 'user.email', 'lan-test@example.invalid')
+  await git(historyRepo, 'config', 'core.autocrlf', 'false')
+  await put(historyRepo, '.credentials.yaml', 'token: TOP_SECRET')
+  await put(historyRepo, 'README.md', 'history guard\n')
+  await git(historyRepo, 'add', '.')
+  await git(historyRepo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'track secret')
+  await git(historyRepo, 'rm', '.credentials.yaml')
+  await git(historyRepo, '-c', 'commit.gpgsign=false', 'commit', '-m', 'remove secret from index')
+  const historyPlan = await planFor(historyWorkspace, 'ws-history')
+  const historyDecision = {
+    originalPlanHash: hashJson(historyPlan),
+    approvedPlanHash: 'd'.repeat(64),
+    selection: { 'ws-history': { included: true, optional: [] } },
+    pathMappings: { 'ws-history': join(root, 'unused-target-history') },
+  }
+  await assert.rejects(
+    createSnapshot({ plan: historyPlan, decision: historyDecision, dataDir }),
+    error => error.code === 'git_history_sensitive',
   )
 
   const rootRepoWorkspace = join(root, 'root-repo-workspace')

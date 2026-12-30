@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import dgram from 'node:dgram'
 import net from 'node:net'
-import { mkdtemp, mkdir, writeFile, rm, readdir, stat } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, readdir, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -18,6 +18,7 @@ import {
   sealJson,
 } from '../lib/protocol.js'
 import { postJson } from '../lib/transport.js'
+import { assertNoCaseInsensitiveCollisions } from '../lib/path-case.js'
 
 async function file(root, relativePath, value) {
   const full = join(root, ...relativePath.split('/'))
@@ -396,6 +397,15 @@ test('end-to-end Phase 0: discovery, pairing, encrypted plan, user-only approval
   // rejection propagates too.
   await file(alpha, 'dedupe-probe-b.txt', 'second plan\n')
   await sender.scanInventory()
+  const fullInventoryState = sender.getUiState()
+  assert.ok(fullInventoryState.inventory)
+  const lightInventoryState = sender.getUiState({
+    includeInventory: false,
+    inventoryFinishedAt: fullInventoryState.inventory.finishedAt,
+  })
+  assert.equal(lightInventoryState.inventory, undefined, 'a poll with an unchanged inventory revision omits the large scan')
+  assert.equal(lightInventoryState.inventoryFinishedAt, fullInventoryState.inventory.finishedAt)
+  assert.ok(sender.getUiState({ includeInventory: false, inventoryFinishedAt: 'stale' }).inventory, 'a changed inventory revision is resent in full')
   await sender.sendRequest(senderPair.pairingId)
   await sender.refresh()
   assert.equal(sender.getUiState().outgoingRequests.length, 2)
@@ -848,6 +858,30 @@ test('service transfer manifest accepts an explicitly selected opt-in directory'
     jobId: unselected.migrationId,
     manifestHash: hashJson(unselected),
   }), error => error.code === 'invalid_transfer_manifest')
+
+  const validate = candidate => service._validateTransferManifest(candidate, {
+    request,
+    pairingId: 'a'.repeat(32),
+    requestId: candidate.requestId,
+    jobId: candidate.migrationId,
+    manifestHash: hashJson(candidate),
+  })
+  const wrongFileSize = structuredClone(manifest)
+  wrongFileSize.workspaces[0].regularFiles[0].size = 2
+  assert.throws(() => validate(wrongFileSize), error => error.code === 'invalid_transfer_manifest')
+  const wrongFileHash = structuredClone(manifest)
+  wrongFileHash.workspaces[0].regularFiles[0].sha256 = 'b'.repeat(64)
+  assert.throws(() => validate(wrongFileHash), error => error.code === 'invalid_transfer_manifest')
+  const missingFileHash = structuredClone(manifest)
+  delete missingFileHash.workspaces[0].regularFiles[0].sha256
+  assert.throws(() => validate(missingFileHash), error => error.code === 'invalid_transfer_manifest')
+  if (process.platform === 'win32') {
+    const colliding = buildManifest([
+      { path: 'big/inside.txt', blobId, sha256: blobId, size: 1 },
+      { path: 'big/INSIDE.txt', blobId, sha256: blobId, size: 1 },
+    ], ['big/sub'])
+    assert.throws(() => validate(colliding), error => error.code === 'invalid_transfer_manifest')
+  }
 })
 
 test('service persists selectable snapshot and receive staging roots and rejects unsafe settings', async t => {
@@ -898,6 +932,68 @@ test('service persists selectable snapshot and receive staging roots and rejects
   t.after(() => reloadedDefaults.close())
   assert.equal(reloadedDefaults.getUiState().paths.snapshotsDir, join(dataDir, 'snapshots'))
   assert.equal(reloadedDefaults.getUiState().paths.transfersDir, join(dataDir, 'transfers'))
+})
+
+test('service persists warm-standby backup retention and opens only plugin-managed directories', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-retention-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const dataDir = join(root, 'data')
+  const opened = []
+  const makeService = (openDirectoryImpl = async directory => { opened.push(directory) }) => new MigrationService({
+    registry: fakeRegistry([]),
+    hostname: () => 'Retention-PC',
+    platform: () => 'win32',
+    discoveryPort: 0,
+    dataDir,
+    openDirectoryImpl,
+  })
+  const service = makeService()
+  t.after(() => service.close())
+  const initial = service.getUiState().paths
+  assert.equal(initial.syncBackupRetention, 10)
+  assert.equal(initial.defaultSyncBackupRetention, 10)
+  assert.equal(initial.backupsDir, join(dataDir, 'backups'))
+  assert.equal(initial.syncDir, join(dataDir, 'sync'))
+  const saved = await service.setStorageRoots({ syncBackupRetention: 3 })
+  assert.equal(saved.paths.syncBackupRetention, 3)
+  assert.equal(JSON.parse(await readFile(join(dataDir, 'storage-roots.json'), 'utf8')).syncBackupRetention, 3)
+  await service.setStorageRoots({ snapshotsRoot: join(root, 'staging', 'snapshots') })
+  assert.equal(service.getUiState().paths.syncBackupRetention, 3, 'saving another root keeps the retention setting')
+  const reloaded = makeService()
+  t.after(() => reloaded.close())
+  assert.equal(reloaded.getUiState().paths.syncBackupRetention, 3)
+  for (const value of [0, 101, 1.5, '3', null]) {
+    await assert.rejects(
+      () => service.setStorageRoots({ syncBackupRetention: value }),
+      error => error.code === 'invalid_sync_backup_retention',
+    )
+  }
+  const expected = new Map([
+    ['data', dataDir],
+    ['backups', join(dataDir, 'backups')],
+    ['snapshots', service.getUiState().paths.snapshotsDir],
+    ['transfers', service.getUiState().paths.transfersDir],
+  ])
+  for (const [kind, directory] of expected) {
+    const state = await service.openDirectory(kind)
+    assert.equal(state.paths.dataDir, dataDir)
+    assert.equal((await stat(directory)).isDirectory(), true)
+  }
+  assert.deepEqual(opened, [...expected.values()])
+  const callsBefore = opened.length
+  for (const kind of ['sync', '..', '../data', '', undefined]) {
+    await assert.rejects(
+      () => service.openDirectory(kind),
+      error => error.code === 'invalid_directory_kind',
+    )
+  }
+  assert.equal(opened.length, callsBefore, 'disallowed or arbitrary directory kinds never reach the OS opener')
+  const failing = makeService(async () => { throw new Error('no desktop') })
+  t.after(() => failing.close())
+  await assert.rejects(
+    () => failing.openDirectory('data'),
+    error => error.code === 'directory_open_failed',
+  )
 })
 
 test('service stopPlan notifies the peer, resets both panels, keeps job history, and refuses during a transfer', async t => {
@@ -953,13 +1049,18 @@ test('service stopPlan notifies the peer, resets both panels, keeps job history,
 
 test('pairing windows rotate, expire, and state never exposes the one-time code to the agent', async t => {
   let now = Date.now()
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-clock-'))
   const target = new MigrationService({
     registry: fakeRegistry([]),
     now: () => now,
     discoveryPort: 0,
     hostname: () => 'Clock-PC',
+    dataDir: join(root, 'data'),
   })
-  t.after(async () => { await target.close() })
+  t.after(async () => {
+    await target.close()
+    await rm(root, { recursive: true, force: true })
+  })
   let state = await target.startListening({ host: '127.0.0.1', port: 0, discoveryPort: 0 })
   const oldCode = normalizePairingCode(state.listener.pairingCode)
   const oldWindowExpiry = Date.parse(state.listener.pairingCodeExpiresAt)
@@ -977,4 +1078,43 @@ test('pairing windows rotate, expire, and state never exposes the one-time code 
 
   const agentView = await target.readOnlyForAgent('status')
   assert.equal(JSON.stringify(agentView).includes(state.listener.pairingCode), false)
+})
+
+test('service exposes the configured plugin version in the panel state', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-version-'))
+  const service = new MigrationService({
+    registry: fakeRegistry([]),
+    discoveryPort: 0,
+    dataDir: join(root, 'data'),
+    pluginVersion: '9.8.7',
+  })
+  t.after(async () => {
+    await service.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  assert.equal(service.getUiState().pluginVersion, '9.8.7')
+})
+
+test('case-insensitive target rejects path-case collisions and rename tombstones', () => {
+  const check = (paths, caseInsensitive = true) => {
+    try {
+      assertNoCaseInsensitiveCollisions(paths, reason => {
+        const error = new Error(reason)
+        error.code = 'invalid_transfer_manifest'
+        throw error
+      }, { caseInsensitive })
+      return null
+    } catch (error) {
+      return error.code
+    }
+  }
+  assert.equal(check({ files: ['docs/Readme.md', 'docs/README.md'] }), 'invalid_transfer_manifest')
+  assert.equal(check({
+    files: ['docs/README.md'], directories: ['docs'], deleted: ['docs/Readme.md'],
+  }), 'invalid_transfer_manifest', 'a case-only rename cannot be a write plus a delete on Windows')
+  assert.equal(check({
+    files: ['docs/README.md'], directories: ['docs'], deleted: ['other.txt'],
+  }), null)
+  assert.equal(check({ files: ['a'], directories: ['A'] }), 'invalid_transfer_manifest')
+  assert.equal(check({ files: ['docs/Readme.md', 'docs/README.md'] }, false), null, 'POSIX stays case-sensitive')
 })

@@ -6,6 +6,9 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useEffect, useState, useRef } = React
     const NS = 'lanMigration'
+    // Inventory scans can be large; keep the last copy for light polls and
+    // for remounting the panel without retransmitting unchanged data.
+    let cachedInventory = null
 
     const EN = {
       title: 'LAN migration',
@@ -15,6 +18,7 @@ window.__ModuleLoader__.load({
       readOnlyBody: 'The target user chooses each target path, approves the plan, and opts in per workspace to conversation history. The source user then starts the migration. Source snapshots are frozen and hashed; target data is verified, backed up, restored, and rolled back on apply failure. Profiles, credentials, settings, and toolchains are not migrated; only explicitly selected conversation history and referenced attachments are included.',
       'sessionNotice.title': 'Migrations change the session environment',
       'sessionNotice.body': 'Conversation sessions are migrated and restored from the original machine into a new environment: the target assigns new session IDs and remaps working directories and structured paths. DSH prompt/model caches are not copied with the session, so cache hit rates can change in the new environment and the first continued turn may be slower than on the original machine.',
+      'sessionNotice.feature': 'Migration and warm standby: one-shot migration sends approved workspace files and selected history sessions from this machine to the peer. Continuous warm standby keeps mirroring file changes and session suffixes to a read-only standby while work continues. Cutover drains the source, takes a final verified delta, then lets the standby become the new source while the old source is fenced as standby. Rollback is another approved cutover.',
       errorTitle: 'Something needs attention',
       loading: 'Loading LAN migration…',
       'guide.title': 'How to run a transfer',
@@ -22,6 +26,33 @@ window.__ModuleLoader__.load({
       'guide.step2': 'Initiator: enter the address and code to pair; the other side approves the pairing.',
       'guide.step3': 'Initiator: scan and send the read-only plan. The first side to send a plan becomes the Sender; the other side is the Receiver and approves it.',
       'guide.step4': 'Sender: click Start migration; both sides watch the job. For return sync, the other side sends a new plan and the roles swap.',
+      'guide.syncTitle': 'Continuous warm standby and cutover',
+      'guide.syncSourceStep1': 'Pair the two machines and keep this machine as the only writer. The other side must remain a read-only standby target.',
+      'guide.syncSourceStep2': 'File changes commit under barrier batches; inactive sessions append while other turns run. The chain below shows the current standby stage.',
+      'guide.syncSourceStep3': 'For a short-downtime switch, click Request cutover. The target user approves before this side drains turns, takes the final delta and verifies it.',
+      'guide.syncSourceStep4': 'The target verifies actual bytes and sessions, increments ownership generation and flips direction. This machine becomes the fenced read-only standby; switching back is another cutover.',
+      'guide.syncTargetStep1': 'Keep this machine read-only: do not run Agents, continue its sessions or edit files while it is a standby target.',
+      'guide.syncTargetStep2': 'The source keeps files and session suffixes updated. The target receives; it never becomes the source automatically.',
+      'guide.syncTargetStep3': 'When a cutover request arrives, review the source, paths and generation, then approve or reject takeover.',
+      'guide.syncTargetStep4': 'After the source drains and sends the final verified delta, this machine becomes the new source; the old source is fenced as standby.',
+      'guide.cutoverTitle': 'Short-downtime cutover and rollback',
+      'guide.cutoverSourceStep1': 'Request cutover, or cancel while it is pending or approved. Ownership cannot change before the target approves.',
+      'guide.cutoverSourceStep2': 'The source pauses tools, waits for running turns to become idle and generates one final barrier batch.',
+      'guide.cutoverSourceStep3': 'The target checks actual file bytes, directories and session event hashes. A mismatch refuses takeover and releases the source fence.',
+      'guide.cutoverSourceStep4': 'After ownership and direction flip, the old source stays fenced. Roll back by having the new source request another cutover; every switch increments the generation.',
+      'guide.cutoverTargetStep1': 'Review the cutover request and the ownership generation. Rejecting changes nothing.',
+      'guide.cutoverTargetStep2': 'Approval agrees to take over after the source finalizes; keep this machine idle and do not edit target files.',
+      'guide.cutoverTargetStep3': 'The source drains turns, fences its tools and sends the final delta. Never use target sessions during this window.',
+      'guide.cutoverTargetStep4': 'On verification success this machine becomes the new source and the old source becomes a fenced standby target.',
+      'guide.reverseTitle': 'Flipped direction and switching back',
+      'guide.reverseSourceStep1': 'Direction is flipped: this machine is the only writer and the former source is now the fenced read-only standby.',
+      'guide.reverseSourceStep2': 'Reverse batches continue updating the old source over swapped direction keys with the same encrypted channel.',
+      'guide.reverseSourceStep3': 'To roll back, request another cutover. The old source user must approve, and the old source then finalizes and flips ownership back.',
+      'guide.reverseSourceStep4': 'Never write on both machines. Each flip increments ownership generation and swaps which key seals each direction.',
+      'guide.reverseTargetStep1': 'This machine is a fenced standby: DSH tools are blocked and it must not be used as a writer.',
+      'guide.reverseTargetStep2': 'The current source updates this machine over the reversed key direction.',
+      'guide.reverseTargetStep3': 'To roll back, the current source requests cutover and the local user approves takeover here.',
+      'guide.reverseTargetStep4': 'After a successful rollback this machine becomes the source again and the other machine is fenced.',
       'flow.roleLabel': 'Local',
       'flow.sender': 'Sender',
       'flow.receiver': 'Receiver',
@@ -48,6 +79,29 @@ window.__ModuleLoader__.load({
       'flow.step.approvePlan': 'Approve plan',
       'flow.step.waitStart': 'Await start',
       'flow.step.restoreComplete': 'Restore complete',
+      'flow.step.sendSyncProposal': 'Send sync proposal',
+      'flow.step.syncApproved': 'Sync approved',
+      'flow.step.startStandby': 'Start warm standby',
+      'flow.step.standbyEstablished': 'Standby established',
+      'flow.step.receiveSyncProposal': 'Receive sync proposal',
+      'flow.step.approveSync': 'Approve continuous sync',
+      'flow.step.awaitSyncStart': 'Await source start',
+      'flow.step.establishStandby': 'Establish standby',
+      'flow.step.continuousStandby': 'Continuous standby',
+      'flow.step.requestCutover': 'Request cutover',
+      'flow.step.targetTakeover': 'Target takeover',
+      'flow.step.finalSyncFlip': 'Final delta & flip',
+      'flow.step.receiveContinuous': 'Receive continuously',
+      'flow.step.keepStandby': 'Stay read-only standby',
+      'flow.step.awaitCutover': 'Await cutover request',
+      'flow.step.receiveCutover': 'Receive cutover request',
+      'flow.step.approveTakeover': 'Approve takeover',
+      'flow.step.awaitFinalSync': 'Await final delta',
+      'flow.step.directionFlipped': 'Direction flipped',
+      'flow.step.reverseSync': 'Reverse sync',
+      'flow.step.rollbackReady': 'Ready to roll back',
+      'flow.step.oldSourceFenced': 'Old source fenced',
+      'flow.step.reverseStandby': 'Reverse standby',
       'flow.state.done': 'Done',
       'flow.state.current': 'In progress',
       'flow.state.pending': 'Upcoming',
@@ -77,7 +131,8 @@ window.__ModuleLoader__.load({
       'actions.rejectPlan': 'Reject plan',
       'actions.stopPlan': 'Stop plan',
       'actions.working': 'Working…',
-      'actions.saveStorageRoots': 'Save staging roots',
+      'actions.saveStorageRoots': 'Save directory settings',
+      'actions.openDir': 'Open',
       'notice.scanDone': 'Workspace inventory refreshed. Nothing was sent.',
       'notice.listening': 'Receiving is on. Only the selected LAN address is listening; pairing still needs your approval.',
       'notice.stopped': 'Receiving stopped and the one-time code was cleared.',
@@ -94,11 +149,16 @@ window.__ModuleLoader__.load({
       'notice.migrationCancelled': 'Cancellation requested. No new chunks will be sent.',
       'notice.codeCopied': 'Pairing code copied.',
       'notice.planStopped': 'Plan stopped. The panel has been reset to initial standby.',
-      'notice.storageRootsSaved': 'Staging roots saved. New jobs will use the new directories.',
+      'notice.storageRootsSaved': 'Directory and retention settings saved. New jobs will use the new staging roots.',
+      'notice.directoryOpened': 'Opened the directory in the system file manager.',
       'local.title': 'This machine',
       'local.listening': 'Receiving',
       'local.stopped': 'Not listening',
       'local.fingerprint': 'Runtime fingerprint',
+      'local.hardware': 'Hardware binding (SHA-256)',
+      'local.hardwareNone': 'Not available on this system',
+      'local.hardwareChanged': 'The hardware UUID differs from the first recorded binding; the peer will reject sync until both sides confirm and re-pair.',
+      'pendingPairs.hardware': 'Hardware binding',
       'local.platform': 'Platform',
       'local.listeningAt': 'Listening only on {address}',
       'local.discoveryOn': 'UDP discovery hint is on',
@@ -107,8 +167,17 @@ window.__ModuleLoader__.load({
       'local.pairingCodeHint': 'Give this code to the source user. It works once, expires automatically, and never grants approval by itself.',
       'local.codeExpires': 'Valid until {time}',
       'local.listenHint': 'Receiving is off by default. Starting it binds only the LAN interface you choose. The source user must enter your code, and you must approve the pairing here.',
-      'local.storageRootsTitle': 'Staging root directories',
-      'local.storageRootsHint': 'Snapshot generation and receive staging roots. Leave a field empty and save to restore its default. Changes apply to new jobs; running or resumable jobs keep their current directory.',
+      'local.storageRootsTitle': 'Directories and warm-standby backup retention',
+      'local.storageRootsHint': 'Staging roots apply to new jobs; running or resumable jobs keep their current directory. Leave a root field empty and save to restore its default. Retention counts only sync-* batch backups; one-shot migration and return backups are never cleaned automatically.',
+      'local.syncBackupRetention': 'Warm-standby backups to keep',
+      'local.syncBackupRetentionNote': 'Newest N sync-* batch backups',
+      'local.syncBackupRetentionHint': 'Whole number from 1 to 100; default 10. Saving, each completed warm-standby target batch, and plugin startup clean up older sync-* batch backups. A batch being applied is skipped.',
+      'local.browseDirsTitle': 'Plugin directories',
+      'local.browseDirsHint': 'Opens the local folder in the system file manager. This is a local action and is not sent to the peer.',
+      'local.dataDirLabel': 'Plugin data directory',
+      'local.backupsDirLabel': 'Backups',
+      'local.snapshotsDirLabel': 'Snapshot staging',
+      'local.transfersDirLabel': 'Receive staging',
       'local.interface': 'LAN interface',
       'local.port': 'Port',
       'local.noInterfaces': 'No private LAN IPv4 interface was found. Connect to a LAN, then reopen this tab.',
@@ -129,6 +198,150 @@ window.__ModuleLoader__.load({
       'pairs.empty': 'No outgoing pairing yet.',
       'pairs.current': 'Active',
       'pairs.sendPending': 'Sending plan…',
+      'sync.title': 'Continuous warm standby & cutover (M1–M3)',
+      'sync.subtitle': 'One-way source → fenced standby target. Files commit at barriers, inactive sessions append hot, and an approved cutover drains turns, verifies actual bytes and sessions, increments ownership generation and flips direction safely.',
+      'sync.standbyTitle': 'Keep the target read-only',
+      'sync.standbyBody': 'While this machine is a standby target, do not run Agents, continue its sessions or edit target files. After a cutover the old source is additionally fenced by the local DSH tool guard. This is not active/active merging.',
+      'sync.roleSource': 'Source · primary',
+      'sync.roleTarget': 'Standby target · read-only',
+      'sync.roleSourceAfterFlip': 'Source · after flip',
+      'sync.roleTargetFenced': 'Fenced standby · old source',
+      'sync.roleSourceDesc': 'This machine is the only writer. The target user must approve a cutover before turns are drained and ownership flips.',
+      'sync.roleTargetDesc': 'This machine is a read-only standby. It never becomes primary automatically; approve a cutover request to take over.',
+      'sync.roleSourceAfterFlipDesc': 'Ownership and key direction are flipped. This machine now writes; the former source is fenced as standby and receives reverse batches.',
+      'sync.roleTargetFencedDesc': 'Direction is flipped. DSH tools on this machine are fenced; it can approve a later cutover to become primary again.',
+      'sync.lockSource': 'Source role locked: keep this machine as the only writer. Switching is done only through cutover; finish or cancel it before another flow.',
+      'sync.lockTarget': 'Target role locked: keep this machine read-only. Do not start another migration until the relationship is removed.',
+      'sync.roleHint': 'The guide and five-step chain follow the feature currently entered: one-shot migration, continuous standby, cutover, or reversed standby.',
+      'sync.proposeButton': 'Propose continuous sync',
+      'sync.lockActive': 'Continuous sync is active. Pause or remove it before starting another flow.',
+      'sync.proposalHint': 'Continuous sync proposal: select one or more workspaces and include history sessions for every selected workspace. Same-titled workspaces are mutually exclusive; differently titled workspaces can be selected together. The source can then keep this standby updated without asking again; the target stays standby.',
+      'sync.approveButton': 'Approve continuous sync',
+      'sync.missingSessions': 'Every selected continuous-sync workspace needs at least one history session. Clear workspaces without history before approving.',
+      'sync.counts': '{batches} batches · {files} files · {sessions} sessions',
+      'sync.lastSuccess': 'Last successful batch: {time}',
+      'sync.neverSynced': 'No successful batch yet',
+      'sync.lag': 'Time since last success: {age}',
+      'sync.lastBatchDuration': 'Last batch: {duration}',
+      'sync.pending': 'Pending batch #{seq}',
+      'sync.progress': 'Batch in progress: {phase} · {bytesDone} / {bytesTotal}',
+      'sync.lastError': 'Sync error {code} · {time}: {message}',
+      'sync.pause': 'Pause',
+      'sync.resume': 'Resume',
+      'sync.remove': 'Remove relationship',
+      'sync.removeHint': 'Removing here does not remove the peer’s saved relationship. Remove it on both sides or pair again to create a new one.',
+      'sync.removeZone.title': 'Review the matched relationship before removing',
+      'sync.removeZone.meta': 'Relationship {syncId} · Batch {batch} · {ownership}',
+      'sync.removeZone.source': 'Sync source',
+      'sync.removeZone.target': 'Sync target',
+      'sync.removeZone.sessions': 'Session mappings: {count}',
+      'sync.removeZone.unmapped': 'target workspace not created yet',
+      'sync.removeZone.noteScope': 'Removing only deletes this machine’s relationship, keys, and cursors. It does not delete files, workspaces, or sessions on either side.',
+      'sync.removeZone.notePeer': 'The peer keeps its own saved relationship. Remove it on both sides separately, and do not start another migration flow until both are removed.',
+      'sync.removeZone.noteNoRetry': 'Do not use “remove → pair again → re-sync” as a retry. Rebuilding for the same peer device and target root reuses the previously mapped target sessions (no new copies), but a changed old copy or a different device/target root still needs manual cleanup. Prefer Pause / Resume.',
+      'sync.removeZone.noteRetry': 'If sync is paused or failed, use Pause / Resume or wait for retry first. Remove only when giving up this relationship for good.',
+      'sync.removeZone.confirmTitle': 'Remove this relationship?',
+      'sync.removeZone.confirmBody': 'Only this machine’s sync state and keys are deleted; files, workspaces, and sessions already on either side stay. This cannot be undone. Click “Confirm remove” to continue.',
+      'sync.removeZone.confirm': 'Confirm remove',
+      'sync.removeZone.cancel': 'Cancel',
+      'sync.targetPathLabel': 'Target device and path',
+      'sync.sourcePathLabel': 'Source device and path',
+      'sync.multiWorkspaceTitle': '{count} workspaces',
+      'sync.multiWorkspaceMeta': 'One continuous relationship · {count} workspaces',
+      'sync.workspacesTitle': 'Workspaces and paths in this relationship',
+      'sync.cutover.multiUnsupported': 'Cutover and rollback are not supported by the current relationship or peer version. Update both ends to the latest version and retry.',
+      'sync.cutover.multiTogether': 'All workspaces in this relationship switch together: every workspace must pass file, directory and session verification before ownership flips; no workspace is switched alone.',
+      'sync.sourceDevice': 'Source device',
+      'sync.peerEndpoint': 'Peer endpoint',
+      'sync.ownership': 'Ownership generation',
+      'sync.ownershipValue': 'Generation {generation} · {direction}',
+      'sync.direction.forward': 'forward key channel',
+      'sync.direction.reverse': 'reversed key channel',
+      'sync.fencedTitle': 'This machine is fenced as a standby',
+      'sync.fencedBody': 'The old source is no longer a writer. DSH tools here are blocked by the standby fence; do not bypass the plugin to edit files or start Agents. The local user can approve a later cutover to take ownership back.',
+      'sync.fencedError': 'Standby fence is not active yet: {message}',
+      'sync.fencedWaiting': 'Old source fenced; waiting for the new source to confirm and resume reverse sync.',
+      'sync.flipPending': 'Waiting for the old source to confirm the flip…',
+      'sync.listener': 'Standby listener',
+      'sync.cutover.title': 'Cutover and rollback',
+      'sync.cutover.request': 'Request cutover',
+      'sync.cutover.requestRollback': 'Request rollback cutover',
+      'sync.cutover.requesting': 'Requesting cutover…',
+      'sync.cutover.pendingBatchHint': 'A sync batch is still waiting for target confirmation; cutover can be requested after it completes.',
+      'sync.cutover.cancel': 'Cancel cutover',
+      'sync.cutover.clear': 'Clear cutover record',
+  'sync.cutover.approve': 'Approve takeover',
+  'sync.cutover.reject': 'Reject takeover',
+  'sync.cutover.withdraw': 'Withdraw approval',
+      'sync.cutover.noRequest': 'No cutover in progress. Keep this machine as the only writer; the standby target receives every batch.',
+      'sync.cutover.targetIdle': 'No cutover request is pending. Keep this machine read-only; the source can request takeover when ready.',
+      'sync.cutover.pendingSource': 'Cutover request sent. The target user must approve it. Nothing is drained or changed yet; you can still cancel.',
+      'sync.cutover.approvedSource': 'Target approved. Waiting for active turns to drain and DSH tools to pause before the final delta and verification.',
+      'sync.cutover.drainingSource': 'Draining active turns and pausing DSH tools before the final barrier.',
+      'sync.cutover.finalizingSource': 'Final barrier batch and verification in progress; target takeover is not complete yet.',
+      'sync.cutover.committingSource': 'Final delta verified; committing ownership flip. A lost response is retried idempotently without resuming source batches.',
+      'sync.cutover.failedSource': 'Cutover failed: {message}. Ownership did not change; clear the request and retry.',
+      'sync.cutover.rejectedSource': 'The target rejected takeover. This machine remains the source; clear the request to continue standby.',
+      'sync.cutover.pendingTarget': 'The source requests a cutover to this machine. Approving makes this machine take over after the source drains and sends one final verified delta. Rejecting changes nothing.',
+      'sync.cutover.approvedTarget': 'Takeover approved. Keep this machine on standby and do not edit files or run Agents while the source finalizes.',
+      'sync.cutover.rejectedTarget': 'Takeover rejected. This machine remains the standby target.',
+      'sync.cutover.receiptSource': 'Direction flipped: this machine is the new source; the old source is a fenced read-only standby.',
+      'sync.cutover.receiptTarget': 'Direction flipped: this machine is now a fenced read-only standby. The local DSH tool guard stays active until a later takeover or removal.',
+      'sync.status.waiting': 'Waiting for first batch',
+      'sync.status.syncing': 'Syncing',
+      'sync.status.synced': 'Synced',
+      'sync.status.dirty': 'Changes pending',
+      'sync.status.retrying': 'Retrying',
+      'sync.status.blocked': 'Needs attention',
+      'sync.status.paused': 'Paused',
+      'sync.status.ready': 'Standby ready',
+      'sync.status.receiving': 'Receiving batch',
+      'sync.status.flipping': 'Flipping direction',
+      'sync.status.offline': 'Peer offline',
+      'sync.peerStatusTarget': 'Target availability',
+      'sync.peerStatusSource': 'Source availability',
+      'sync.peerOnline': 'Online',
+      'sync.peerOffline': 'Offline',
+      'sync.peerUnknown': 'Not seen yet',
+      'sync.peerLastSeen': 'Last contact: {time}',
+      'sync.peerNeverSeen': 'No authenticated heartbeat yet',
+      'sync.peerPaused': 'Peer is online; continuous sync is paused on its side.',
+      'sync.peerUnknownBody': 'No authenticated heartbeat has been received from the peer yet. This is expected briefly after upgrading; both sides need 0.11.1+.',
+      'sync.peerOfflineTitle': 'Peer DSH is offline: {device}',
+      'sync.peerOfflineSourceBody': 'Local changes stay pending on this machine and are not counted as synced. Start DSH on the target and keep its listener active; the next heartbeat reconnects automatically.',
+      'sync.peerOfflineTargetBody': 'The source DSH is unreachable. This machine stays a read-only standby and does not become primary automatically. Wait for the source to return, then approve a cutover if needed.',
+      'sync.flowDirection': 'Warm-standby direction:',
+      'sync.direction.localToPeer': 'this machine → peer',
+      'sync.direction.peerToLocal': 'peer → this machine',
+      'sync.sourceKeepTargetTitle': 'Keep the standby target idle and read-only',
+      'sync.sourceKeepTargetBody': 'The target is only the standby copy: do not run its Agents, continue its sessions or edit its files. This machine is the only writer; keep it online so the target can receive batches and verify a cutover. If the target is offline, changes remain pending here and are not counted as synced.',
+      'sync.targetKeepStandbyTitle': 'Keep this machine read-only as the standby target',
+      'sync.targetKeepStandbyBody': 'This machine is the standby target: do not run Agents here, continue its sessions or edit target files. Only the source writes. When a cutover request arrives, review and approve takeover; never start writing here before the flip completes. If the source is offline, this machine stays read-only and waits.',
+      'sync.concepts.title': 'Feature meanings',
+      'sync.concepts.ownership': 'Ownership generation: increases by 1 after every successful cutover or rollback. Both sides must agree on it; it rejects stale cutover requests and helps crash recovery.',
+      'sync.concepts.cutover': 'Cutover and rollback: the source drains running turns and pauses its tools, then takes one final delta; the target verifies actual file bytes and session hashes before taking ownership. Rollback is not automatic — the current source requests another cutover and the standby user approves it.',
+      'sync.concepts.direction': 'Direction flipped: after cutover the former target is the only source and the old source is a fenced, read-only standby. Sync keeps the same channel but swaps which direction key seals requests and responses. Rolling back flips the direction again and increments the ownership generation.',
+      'sync.hint.proposalSource': 'Current feature: continuous sync proposal · this machine waits for the target to approve exactly one workspace',
+      'sync.hint.proposalTarget': 'Current feature: review continuous sync proposal · select exactly one workspace and require its history sessions',
+      'sync.hint.syncSource': 'Current feature: continuous warm-standby source · this machine is the only writer; keep the target idle and read-only',
+      'sync.hint.syncTarget': 'Current feature: read-only standby target · this machine only receives and never becomes primary automatically',
+      'sync.hint.cutoverSource': 'Current feature: short-downtime cutover (source) · the target approves first, then this machine drains, finalizes and flips',
+      'sync.hint.cutoverTarget': 'Current feature: review takeover · approval agrees to take over only after the source finalizes and verification passes',
+      'sync.hint.reverseSource': 'Current feature: new source after direction flip · the old source is fenced as standby; request another cutover to roll back',
+      'sync.hint.reverseTarget': 'Current feature: fenced standby after direction flip · DSH tools here are blocked; approve a later cutover to take ownership back',
+      'notice.syncPlanSent': 'Continuous sync proposal sent.',
+      'notice.syncStarted': 'Continuous sync established; the first batch will start automatically.',
+      'notice.syncPaused': 'Continuous sync paused.',
+      'notice.syncResumed': 'Continuous sync resumed.',
+      'notice.syncRemoved': 'Continuous sync removed on this side.',
+      'notice.cutoverRequested': 'Cutover request sent; waiting for the target user to approve.',
+      'notice.cutoverCancelled': 'Cutover request cancelled; the relationship is unchanged.',
+  'notice.cutoverApproved': 'Takeover approved; waiting for the source to drain and finalize.',
+  'notice.cutoverRejected': 'Takeover rejected; the relationship is unchanged.',
+  'notice.cutoverWithdrawn': 'Takeover approval withdrawn; the source cannot flip ownership unless you approve again.',
+      'outgoing.syncNote': 'This approved request is a continuous sync proposal. Starting it creates a persistent standby relationship; later deltas run without new approvals.',
+      'outgoing.startContinuousSync': 'Start continuous sync',
+      'outgoing.startingSync': 'Starting continuous sync…',
       'pendingPairs.title': 'Pairing requests for you',
       'pendingPairs.subtitle': 'These requests come from a device that knows your one-time code. Only you can approve them here.',
       'pendingPairs.from': 'Device',
@@ -167,7 +380,11 @@ window.__ModuleLoader__.load({
       'inventory.moreExclusions': 'Nested exclusions counted',
       'incoming.title': 'Migration requests for you',
       'incoming.subtitle': 'Every request is bound to its paired device, request ID, and plan hash. Only you can approve, reject, or change the selection here.',
-      'incoming.empty': 'No migration request yet. After pairing is approved, the source can send a read-only plan.',
+      'incoming.syncTitle': 'Continuous sync requests for you',
+      'incoming.syncSubtitle': 'Choose exactly one source workspace and enter its target path on this machine. Approving only records your decision; the source user must still click Start continuous sync.',
+      'incoming.returnTitle': 'Return sync requests for you',
+      'incoming.returnSubtitle': 'These requests write back to the original workspace. Their target path is locked; only you can approve or reject them here.',
+      'incoming.empty': 'No request needs your confirmation yet. After pairing is approved, the source user can send a read-only plan or a continuous sync proposal.',
       'incoming.source': 'From',
       'incoming.receivedAt': 'Received {time}',
       'incoming.planHash': 'Plan hash',
@@ -192,6 +409,8 @@ window.__ModuleLoader__.load({
       'incoming.expired': 'This request expired before a decision was made.',
       'incoming.moreDetails': 'Show directories, large folders, and exclusions',
       'incoming.willBeExcluded': 'Excluded from this selection',
+      'incoming.duplicateTitleBadge': 'Duplicate title',
+      'incoming.duplicateTitles': 'Duplicate workspace titles: {titles}. These are different source directories, not duplicates, and they are not merged. Same-titled workspaces are mutually exclusive (choose only one); differently titled workspaces can be selected together. Use the snapshot source path to choose the right one.',
       'incoming.noWorkspaceSelected': 'Select at least one workspace to approve.',
       'incoming.listeningRequired': 'Receiving is stopped. Keep receiving on so your decision can be returned to the source.',
       'incoming.selectionPreview': 'Current selection: {workspaces} workspaces · {size} · {files} files · {sessions} conversations',
@@ -334,6 +553,10 @@ window.__ModuleLoader__.load({
       'err.transferMismatch': 'The migration job ID does not match the approved plan. Send a new read-only plan and try again.',
       'err.invalidStorageRoot': 'Enter an absolute staging directory that is not a disk root and not the plugin data directory itself.',
       'err.invalidStorageRoots': 'Staging root settings are invalid.',
+      'err.invalidSyncBackupRetention': 'Choose a whole number from 1 to 100 for the warm-standby backup retention.',
+      'err.invalidDirectoryKind': 'Only the plugin data, backups, snapshot staging, or receive staging directory can be opened.',
+      'err.directoryUnavailable': 'The directory could not be created for browsing. Check that the configured location is accessible.',
+      'err.directoryOpenFailed': 'The system file manager could not open the directory.',
       'err.storageRootOverlap': 'Snapshot generation and receive staging roots cannot be the same or contain each other.',
       'err.storageRootUnusable': 'The staging directory could not be created or written. Choose another directory.',
       'err.snapshotRootInsideSource': 'The snapshot staging root cannot be inside a workspace being snapshotted. Change it in the panel and retry.',
@@ -348,6 +571,7 @@ window.__ModuleLoader__.load({
       readOnlyBody: '目标端用户选择每个目标路径、批准计划，并逐工作区选择是否迁移历史会话；随后由发起端用户点击开始。源端冻结并哈希快照；目标端校验、备份、恢复，应用阶段失败会回滚。不迁移 profile、凭据、设置或工具链；只包含明确勾选的历史会话及其引用到的附件。',
       'sessionNotice.title': '迁移会改变会话（session）环境',
       'sessionNotice.body': '历史会话会从原终端迁移并恢复到新环境中：目标端会重新生成会话 ID，并重新映射工作目录与结构化路径。DSH 的提示词/模型等缓存不会随会话复制，因此新环境中的缓存命中率会发生变化，恢复后的首次继续对话可能比原终端慢。',
+      'sessionNotice.feature': '迁移与热备功能：一次性迁移把已批准的工作区文件与所选历史会话从本机发送到对端；持续热备在工作继续时持续把文件变化与历史会话后缀镜像到只读待命目标端。切换会排空源端、完成最终补差与校验，由待命目标端接管为新源端，旧源被隔离为只读待命备机；回退就是由当前源端再次发起并经待命端批准的下一次切换。',
       errorTitle: '需要注意',
       loading: '正在加载局域网迁移…',
       'guide.title': '使用流程',
@@ -355,6 +579,33 @@ window.__ModuleLoader__.load({
       'guide.step2': '发起配对的一端：填写地址与配对码发起配对；对端批准配对。',
       'guide.step3': '发起端：扫描并发送只读计划。先发送只读计划的一方成为发送端，对端成为接收端并批准计划。',
       'guide.step4': '发送端：点击“开始迁移”，双方查看任务进度。回传时由另一方发送新计划，发送端与接收端互换。',
+      'guide.syncTitle': '持续热备、短停机切换与回退',
+      'guide.syncSourceStep1': '完成配对，并保持本机为唯一写入方。对端必须保持只读待命，不要在目标端运行 Agent、继续会话或编辑文件。',
+      'guide.syncSourceStep2': '文件变化在屏障批次中提交；非活动会话可在其他轮次运行时热备追加。下方链式流程会显示当前热备阶段。',
+      'guide.syncSourceStep3': '需要短停机切换时点击“请求切换”。目标端用户批准后，本机才会排空轮次、生成最终补差并校验。',
+      'guide.syncSourceStep4': '目标端核对实际文件字节与会话哈希、递增所有权代次并翻转方向。本机成为被隔离的只读待命备机；回退是下一次切换。',
+      'guide.syncTargetStep1': '本机作为待命目标端时必须保持只读：不要运行 Agent、继续目标端会话或编辑目标文件。',
+      'guide.syncTargetStep2': '源端会持续更新文件与会话后缀；目标端只接收，不会自动变为主端。',
+      'guide.syncTargetStep3': '收到切换请求后，核对源端、路径与所有权代次，再由本机用户批准或拒绝接管。',
+      'guide.syncTargetStep4': '源端排空并发送最终补差后，本机校验通过才成为新的源端；旧源会被隔离为只读待命备机。',
+      'guide.cutoverTitle': '短停机切换、校验与回退',
+      'guide.cutoverSourceStep1': '点击“请求切换”；在待批准或已批准阶段可取消，目标端批准前不会改变所有权。',
+      'guide.cutoverSourceStep2': '源端暂停工具、等待正在运行的轮次空闲，然后生成唯一一个最终补差批次。',
+      'guide.cutoverSourceStep3': '目标端校验实际文件字节、目录与会话事件哈希；不一致会拒绝接管并释放源端隔离。',
+      'guide.cutoverSourceStep4': '所有权与方向翻转后旧源保持隔离。回退由当前源端再次发起切换；每次切换都会递增所有权代次。',
+      'guide.cutoverTargetStep1': '核对切换请求与所有权代次；拒绝不会改变任何状态。',
+      'guide.cutoverTargetStep2': '批准表示同意在源端最终补差后接管；本机必须保持空闲，不要编辑目标文件。',
+      'guide.cutoverTargetStep3': '源端会排空轮次、隔离本机工具并发送最终增量；此窗口内绝不能使用目标端会话。',
+      'guide.cutoverTargetStep4': '校验通过后本机成为新的源端，旧源成为被隔离的只读待命目标端。',
+      'guide.reverseTitle': '方向翻转后继续同步与回退',
+      'guide.reverseSourceStep1': '方向已翻转：本机是唯一写入方，旧源现在是受隔离守卫保护的只读待命备机。',
+      'guide.reverseSourceStep2': '反向批次使用互换后的方向密钥和同一个加密通道继续更新旧源。',
+      'guide.reverseSourceStep3': '需要回退时，由当前源端再次请求切换；旧源本机用户批准后，旧源会最终补差并把所有权切回。',
+      'guide.reverseSourceStep4': '不要两端同时写入。每次翻转都会递增所有权代次，并交换每个方向使用的密钥。',
+      'guide.reverseTargetStep1': '本机是被隔离的待命备机：DSH 工具已被拦截，不应再作为写入方使用。',
+      'guide.reverseTargetStep2': '当前源端通过互换后的方向密钥继续更新本机。',
+      'guide.reverseTargetStep3': '需要回退时，当前源端发起切换，由本机用户在本地面板批准接管。',
+      'guide.reverseTargetStep4': '回退成功后本机重新成为源端，对端成为被隔离的待命备机。',
       'flow.roleLabel': '本机',
       'flow.sender': '发送端',
       'flow.receiver': '接收端',
@@ -381,6 +632,29 @@ window.__ModuleLoader__.load({
       'flow.step.approvePlan': '批准计划',
       'flow.step.waitStart': '等待开始',
       'flow.step.restoreComplete': '恢复完成',
+      'flow.step.sendSyncProposal': '发送同步提议',
+      'flow.step.syncApproved': '对端批准同步',
+      'flow.step.startStandby': '开始热备',
+      'flow.step.standbyEstablished': '热备已建立',
+      'flow.step.receiveSyncProposal': '收到同步提议',
+      'flow.step.approveSync': '批准持续同步',
+      'flow.step.awaitSyncStart': '等待源端开始',
+      'flow.step.establishStandby': '建立热备',
+      'flow.step.continuousStandby': '持续热备',
+      'flow.step.requestCutover': '请求切换',
+      'flow.step.targetTakeover': '目标批准接管',
+      'flow.step.finalSyncFlip': '最终补差与翻转',
+      'flow.step.receiveContinuous': '持续接收',
+      'flow.step.keepStandby': '保持只读待命',
+      'flow.step.awaitCutover': '等待切换请求',
+      'flow.step.receiveCutover': '收到切换请求',
+      'flow.step.approveTakeover': '批准接管',
+      'flow.step.awaitFinalSync': '等待最终补差',
+      'flow.step.directionFlipped': '方向已翻转',
+      'flow.step.reverseSync': '反向同步',
+      'flow.step.rollbackReady': '可再次切换回退',
+      'flow.step.oldSourceFenced': '旧源隔离待命',
+      'flow.step.reverseStandby': '反向待命',
       'flow.state.done': '已完成',
       'flow.state.current': '进行中',
       'flow.state.pending': '待完成',
@@ -410,7 +684,8 @@ window.__ModuleLoader__.load({
       'actions.rejectPlan': '拒绝计划',
       'actions.stopPlan': '停止计划',
       'actions.working': '处理中…',
-      'actions.saveStorageRoots': '保存暂存目录',
+      'actions.saveStorageRoots': '保存目录与保留设置',
+      'actions.openDir': '打开',
       'notice.scanDone': '工作区盘点已刷新，没有发送任何内容。',
       'notice.listening': '接收已开启。只监听所选局域网地址；配对仍需要你本人批准。',
       'notice.stopped': '接收已停止，一次性配对码已清除。',
@@ -427,11 +702,16 @@ window.__ModuleLoader__.load({
       'notice.migrationCancelled': '已请求取消，正在停止后续分块发送。',
       'notice.codeCopied': '配对码已复制。',
       'notice.planStopped': '计划已停止，面板已重置到初始待命。',
-      'notice.storageRootsSaved': '暂存根目录已保存；新任务将使用新目录。',
+      'notice.storageRootsSaved': '目录与保留设置已保存；新任务将使用新的暂存根目录。',
+      'notice.directoryOpened': '已在系统文件管理器中打开目录。',
       'local.title': '本机',
       'local.listening': '接收中',
       'local.stopped': '未监听',
       'local.fingerprint': '运行时指纹',
+      'local.hardware': '硬件序列绑定（SHA-256）',
+      'local.hardwareNone': '本系统未取得',
+      'local.hardwareChanged': '硬件序列 UUID 与首次记录不一致；对端会拒绝同步，需两端确认后重新配对。',
+      'pendingPairs.hardware': '硬件绑定',
       'local.platform': '平台',
       'local.listeningAt': '仅在 {address} 上监听',
       'local.discoveryOn': 'UDP 发现提示已开启',
@@ -440,8 +720,17 @@ window.__ModuleLoader__.load({
       'local.pairingCodeHint': '把此码交给发起端用户。仅可使用一次、会自动过期，本身并不代表批准。',
       'local.codeExpires': '有效至 {time}',
       'local.listenHint': '接收默认关闭。开启后只绑定你选择的局域网网卡。发起端用户输入配对码后，仍需你在这里亲自批准配对。',
-      'local.storageRootsTitle': '暂存根目录设置',
-      'local.storageRootsHint': '快照生成与接收暂存根目录。留空保存即恢复该目录默认值。修改对新任务生效；正在进行或可续传的任务继续使用原目录。',
+      'local.storageRootsTitle': '目录设置与热备备份保留',
+      'local.storageRootsHint': '暂存根目录修改对新任务生效；正在进行或可续传的任务继续使用原目录。根目录留空保存即恢复默认值。保留数量只统计 sync-* 批次备份；一次性迁移和回传备份不会自动清理。',
+      'local.syncBackupRetention': '热备备份保留数量',
+      'local.syncBackupRetentionNote': '只保留最近 N 个 sync-* 批次备份',
+      'local.syncBackupRetentionHint': '范围 1–100，默认 10。保存设置、每个热备目标批次结束以及插件启动时会自动清理更旧的 sync-* 批次备份；正在应用的批次不会被清理。',
+      'local.browseDirsTitle': '浏览插件目录',
+      'local.browseDirsHint': '在系统文件管理器中打开本机目录。此操作只影响本机，不会发送给对端。',
+      'local.dataDirLabel': '插件数据目录',
+      'local.backupsDirLabel': '备份目录',
+      'local.snapshotsDirLabel': '快照暂存',
+      'local.transfersDirLabel': '接收暂存',
       'local.interface': '局域网网卡',
       'local.port': '端口',
       'local.noInterfaces': '没有找到私有局域网的 IPv4 网卡。请先连接局域网，再重新打开此标签页。',
@@ -462,6 +751,150 @@ window.__ModuleLoader__.load({
       'pairs.empty': '尚未向任何目标发起配对。',
       'pairs.current': '当前生效',
       'pairs.sendPending': '正在发送计划…',
+      'sync.title': '持续热备与切换（M1–M3）',
+      'sync.subtitle': '源端单向复制到受隔离的待命目标端。文件在屏障提交，非活动会话可热备追加；经批准的切换会排空轮次、校验实际文件与会话、递增所有权代次并安全翻转方向。',
+      'sync.standbyTitle': '目标端应保持待命，不要继续使用',
+      'sync.standbyBody': '本机作为待命目标端时，不要运行 Agent、继续本机会话或编辑目标文件。切换后旧源还会被本机 DSH 工具隔离守卫拦截。这不是双向同时写入的合并。',
+      'sync.roleSource': '源端 · 主端',
+      'sync.roleTarget': '待命目标端 · 只读',
+      'sync.roleSourceAfterFlip': '源端 · 方向翻转后',
+      'sync.roleTargetFenced': '已隔离的待命备机 · 旧源',
+      'sync.roleSourceDesc': '本机是唯一写入方。目标端用户必须批准切换，随后才会排空轮次并翻转所有权。',
+      'sync.roleTargetDesc': '本机是只读待命目标端，不会自动成为主端；收到切换请求时由本机用户批准接管。',
+      'sync.roleSourceAfterFlipDesc': '所有权与方向密钥已经翻转。本机现在负责写入；旧源被隔离为待命备机并接收反向批次。',
+      'sync.roleTargetFencedDesc': '方向已经翻转，本机 DSH 工具已被隔离；本机用户可批准下一次切换重新取得所有权。',
+      'sync.lockSource': '源端角色已锁定：本机只能作为唯一写入方；切换只能走“请求切换”，完成或取消后才能进行其他流程。',
+      'sync.lockTarget': '待命目标端角色已锁定：本机必须保持只读；移除关系前不能开始其他迁移。',
+      'sync.roleHint': '使用说明与五步链会随当前进入的功能更新：一次性迁移、持续热备、切换或翻转后的待命备机。',
+      'sync.proposeButton': '发送持续同步提议',
+      'sync.lockActive': '持续同步正在运行；请先暂停或移除它，再开始其他流程。',
+      'sync.proposalHint': '持续同步提议：可批准一个或多个工作区，每个所选工作区都必须包含历史会话。同名工作区只能选择一个，不同名工作区可以同时选择。之后源端可以自动保持这些待命副本更新，无需每次再批准；目标端应保持待命。',
+      'sync.approveButton': '批准持续同步',
+      'sync.missingSessions': '每个选中的持续同步工作区都需要至少一个历史会话。请先取消没有历史会话的工作区再批准。',
+      'sync.counts': '已同步 {batches} 批 · {files} 个文件 · {sessions} 个会话',
+      'sync.lastSuccess': '最近成功批次：{time}',
+      'sync.neverSynced': '尚未成功同步',
+      'sync.lag': '距上次成功：{age}',
+      'sync.lastBatchDuration': '上一批次耗时：{duration}',
+      'sync.pending': '待重试批次 #{seq}',
+      'sync.progress': '当前批次：{phase} · {bytesDone} / {bytesTotal}',
+      'sync.lastError': '同步错误 {code}（{time}）：{message}',
+      'sync.pause': '暂停',
+      'sync.resume': '继续',
+      'sync.remove': '移除关系',
+      'sync.removeHint': '只移除本机保存的持续同步关系，不会自动移除对端关系。请在两端分别移除，或移除后重新配对创建新关系。',
+      'sync.removeZone.title': '移除前核对当前已匹配的同步关系',
+      'sync.removeZone.meta': '关系 {syncId} · 批次 {batch} · {ownership}',
+      'sync.removeZone.source': '同步源',
+      'sync.removeZone.target': '同步目标',
+      'sync.removeZone.sessions': '会话映射：{count} 个',
+      'sync.removeZone.unmapped': '目标工作区尚未建立',
+      'sync.removeZone.noteScope': '移除只删除本机的关系、密钥与游标，不会删除源端或目标端的文件、工作区或会话。',
+      'sync.removeZone.notePeer': '对端仍保留自己的同步关系，请在两端分别移除；两端都移除前不要开始其他迁移流程。',
+      'sync.removeZone.noteNoRetry': '不要用“移除 → 重新配对 → 重新热备”来重试：同一设备对、同一目标根重建时会复用上次映射的目标会话（不再新建副本），但旧副本已变化或更换设备/目标根时仍需人工清理。优先使用“暂停 / 继续”。',
+      'sync.removeZone.noteRetry': '同步暂停或出错时，请优先使用“暂停 / 继续”或等待自动重试；只有确实要彻底放弃这条关系时才移除。',
+      'sync.removeZone.confirmTitle': '确认移除这条关系？',
+      'sync.removeZone.confirmBody': '只会删除本机的同步状态与密钥；两端已经存在的文件、工作区和会话不会被删除。此操作不可撤销，点击“确认移除”后立即执行。',
+      'sync.removeZone.confirm': '确认移除',
+      'sync.removeZone.cancel': '取消',
+      'sync.targetPathLabel': '目标设备与路径',
+      'sync.sourcePathLabel': '来源设备与路径',
+      'sync.multiWorkspaceTitle': '{count} 个工作区',
+      'sync.multiWorkspaceMeta': '一条持续同步关系 · {count} 个工作区',
+      'sync.workspacesTitle': '此关系中的工作区与路径',
+      'sync.cutover.multiUnsupported': '当前关系或对端版本不支持切换与回退，请确认两端均为最新版本后重试。',
+      'sync.cutover.multiTogether': '多工作区关系会整体切换：上述工作区全部通过文件、目录与会话校验后才翻转所有权，不会只切其中一部分。',
+      'sync.sourceDevice': '来源设备',
+      'sync.peerEndpoint': '对端地址',
+      'sync.ownership': '所有权代次',
+      'sync.ownershipValue': '代次 {generation} · {direction}',
+      'sync.direction.forward': '正向密钥通道',
+      'sync.direction.reverse': '反向密钥通道',
+      'sync.fencedTitle': '本机已隔离为待命备机',
+      'sync.fencedBody': '旧源不再是写入方：本机 DSH 工具已被待命隔离守卫拦截，请不要绕过插件直接编辑文件或启动 Agent。本机用户仍可批准后续切换重新取得所有权。',
+      'sync.fencedError': '待命隔离尚未生效：{message}',
+      'sync.fencedWaiting': '旧源已隔离，正在等待新源确认翻转并恢复反向同步。',
+      'sync.flipPending': '正在等待旧源确认方向翻转…',
+      'sync.listener': '待命监听地址',
+      'sync.cutover.title': '切换与回退',
+      'sync.cutover.request': '请求切换',
+      'sync.cutover.requestRollback': '请求切换回退',
+      'sync.cutover.requesting': '正在请求切换…',
+      'sync.cutover.pendingBatchHint': '持续同步还有一批仍在等待目标端确认，确认完成后才能请求切换。',
+      'sync.cutover.cancel': '取消切换',
+      'sync.cutover.clear': '清除切换记录',
+  'sync.cutover.approve': '批准接管',
+  'sync.cutover.reject': '拒绝接管',
+  'sync.cutover.withdraw': '撤回批准',
+      'sync.cutover.noRequest': '当前没有进行中的切换。请保持本机为唯一写入方，待命目标端会持续接收批次。',
+      'sync.cutover.targetIdle': '当前没有待处理的切换请求。请保持本机只读待命；源端准备好后可以请求接管。',
+      'sync.cutover.pendingSource': '切换请求已发送，等待目标端用户批准。目前尚未排空或改变任何状态，仍可取消。',
+      'sync.cutover.approvedSource': '目标端已批准。正在等待活动轮次空闲并暂停本机 DSH 工具，然后执行最终补差与校验。',
+      'sync.cutover.drainingSource': '正在等待活动轮次空闲并暂停 DSH 工具，随后进入最终屏障。',
+      'sync.cutover.finalizingSource': '正在生成最终补差批次并校验；目标端接管尚未完成。',
+      'sync.cutover.committingSource': '最终补差已确认，正在提交所有权翻转。若响应丢失会幂等重试，不会恢复源端普通批次。',
+      'sync.cutover.failedSource': '切换失败：{message}。所有权没有改变；请清除本次请求后重试。',
+      'sync.cutover.rejectedSource': '目标端拒绝了接管。本机仍是源端；清除请求后可继续热备。',
+      'sync.cutover.pendingTarget': '源端请求切换到本机。批准后，源端会排空轮次并发送最终增量，校验通过后由本机接管。拒绝不会改变任何状态。',
+      'sync.cutover.approvedTarget': '已批准接管。源端最终补差期间请保持本机待命，不要编辑文件或运行 Agent。',
+      'sync.cutover.rejectedTarget': '已拒绝接管。本机仍为待命目标端。',
+      'sync.cutover.receiptSource': '方向已翻转：本机现在是新源端，旧源已成为受隔离的只读待命备机。',
+      'sync.cutover.receiptTarget': '方向已翻转：本机现在是受隔离的只读待命备机。本机 DSH 工具守卫会持续生效，直到下次接管或移除关系。',
+      'sync.status.waiting': '等待首批同步',
+      'sync.status.syncing': '同步中',
+      'sync.status.synced': '已同步',
+      'sync.status.dirty': '有变更待同步',
+      'sync.status.retrying': '正在重试',
+      'sync.status.blocked': '需要处理',
+      'sync.status.paused': '已暂停',
+      'sync.status.ready': '待命就绪',
+      'sync.status.receiving': '正在接收批次',
+      'sync.status.flipping': '正在翻转方向',
+      'sync.status.offline': '对端已离线',
+      'sync.peerStatusTarget': '目标端状态',
+      'sync.peerStatusSource': '来源端状态',
+      'sync.peerOnline': '在线',
+      'sync.peerOffline': '离线',
+      'sync.peerUnknown': '尚未确认',
+      'sync.peerLastSeen': '最近联系：{time}',
+      'sync.peerNeverSeen': '尚未收到认证心跳',
+      'sync.peerPaused': '对端在线，但对端的持续同步已暂停。',
+      'sync.peerUnknownBody': '尚未收到对端的认证心跳。刚升级后可能短暂如此；两端都需要 0.11.1+。',
+      'sync.peerOfflineTitle': '对端 DSH 已关闭或不可达：{device}',
+      'sync.peerOfflineSourceBody': '本机变更仍留在本地等待，不会显示为已同步。请启动目标端 DSH 并保持监听；下一次心跳会自动恢复连接。',
+      'sync.peerOfflineTargetBody': '无法联系源端 DSH。本机继续保持只读待命，不会自动成为主端；请等待源端恢复，需要时再批准切换。',
+      'sync.flowDirection': '热备方向：',
+      'sync.direction.localToPeer': '本机 → 对端',
+      'sync.direction.peerToLocal': '对端 → 本机',
+      'sync.sourceKeepTargetTitle': '请保持待命目标端空闲且只读',
+      'sync.sourceKeepTargetBody': '目标端只是待命副本：不要在其上运行 Agent、继续会话或编辑文件。本机是唯一写入方；请保持本机运行和在线，让目标端持续接收批次并在切换时参与校验。目标端离线时，本机变更会留在本地等待，不会显示为已同步。',
+      'sync.targetKeepStandbyTitle': '本机是待命目标端，请保持只读',
+      'sync.targetKeepStandbyBody': '本机是待命目标端：不要在本机运行 Agent、继续会话或编辑目标文件。只有源端负责写入。收到切换请求后请核对并批准接管；所有权翻转完成前，本机绝不能开始写入。源端离线时，本机只保持待命和只读。',
+      'sync.concepts.title': '功能与含义说明',
+      'sync.concepts.ownership': '所有权代次：每次成功切换或回退都会加 1。两端必须一致；它用于拒绝陈旧的切换请求，并支持重启后的恢复判断。',
+      'sync.concepts.cutover': '切换与回退：源端先排空当前轮次并暂停工具，再生成唯一一次最终补差；目标端核对实际文件字节与会话哈希后才会接管。回退不是自动回滚，而是由当前源端再次发起切换，并由待命端用户批准。',
+      'sync.concepts.direction': '方向已翻转：切换后旧目标成为唯一源端，旧源被隔离为只读待命备机；同步仍使用同一通道，但请求与响应改用互换后的方向密钥。再次回退会再次翻转方向，并递增所有权代次。',
+      'sync.hint.proposalSource': '当前功能：持续同步提议 · 本机等待目标端批准，目标端只能选择一个工作区',
+      'sync.hint.proposalTarget': '当前功能：审核持续同步提议 · 本机只批准一个工作区，并必须包含其历史会话',
+      'sync.hint.syncSource': '当前功能：持续热备源端 · 本机是唯一写入方，请保持目标端空闲且只读',
+      'sync.hint.syncTarget': '当前功能：持续热备待命目标端 · 本机只接收，不会自动成为主端',
+      'sync.hint.cutoverSource': '当前功能：短停机切换（源端） · 目标端批准后，本机才排空、最终补差并翻转方向',
+      'sync.hint.cutoverTarget': '当前功能：审核是否接管 · 批准表示同意在源端最终补差并通过校验后接管',
+      'sync.hint.reverseSource': '当前功能：方向翻转后的新源端 · 旧源已隔离为只读待命，需要回退时再次请求切换',
+      'sync.hint.reverseTarget': '当前功能：方向翻转后的待命备机 · 本机 DSH 工具已被隔离，批准下一次切换可重新取得所有权',
+      'notice.syncPlanSent': '已发送持续同步提议。',
+      'notice.syncStarted': '持续同步已建立，首批将在后台自动开始。',
+      'notice.syncPaused': '持续同步已暂停。',
+      'notice.syncResumed': '持续同步已继续。',
+      'notice.syncRemoved': '已移除本机持续同步关系。',
+      'notice.cutoverRequested': '切换请求已发送，等待目标端用户批准。',
+      'notice.cutoverCancelled': '切换请求已取消，持续同步关系保持不变。',
+  'notice.cutoverApproved': '已批准接管，等待源端排空并最终补差。',
+  'notice.cutoverRejected': '已拒绝接管，持续同步关系保持不变。',
+  'notice.cutoverWithdrawn': '已撤回接管批准；在你再次批准前，源端无法翻转所有权。',
+      'outgoing.syncNote': '这是已批准的持续同步提议。开始后会建立持久的待命关系，后续增量自动执行，无需重新批准。',
+      'outgoing.startContinuousSync': '开始持续同步',
+      'outgoing.startingSync': '正在建立持续同步…',
       'pendingPairs.title': '需要你确认的配对',
       'pendingPairs.subtitle': '这些设备已经知道你的一次性配对码，但只有你能在这里批准它们。',
       'pendingPairs.from': '设备',
@@ -500,7 +933,11 @@ window.__ModuleLoader__.load({
       'inventory.moreExclusions': '嵌套排除计数',
       'incoming.title': '需要你确认的迁移请求',
       'incoming.subtitle': '每个请求都绑定已配对设备、请求 ID 和计划哈希。只有你能在这里批准、拒绝或修改选择。',
-      'incoming.empty': '尚无迁移请求。配对获批后，发起端可以发送只读计划。',
+      'incoming.syncTitle': '需要你确认的持续同步请求',
+      'incoming.syncSubtitle': '请只选择一个源工作区，并填写本机目标路径。批准只记录你的选择，仍需发起端用户点击“开始持续同步”。',
+      'incoming.returnTitle': '需要你确认的回传请求',
+      'incoming.returnSubtitle': '这些请求将写回原始工作区，目标路径已锁定；只有你能在这里批准或拒绝。',
+      'incoming.empty': '尚无待确认的请求。配对获批后，发起端可以发送只读计划或持续同步提议。',
       'incoming.source': '来源',
       'incoming.receivedAt': '接收于 {time}',
       'incoming.planHash': '计划哈希',
@@ -525,6 +962,8 @@ window.__ModuleLoader__.load({
       'incoming.expired': '此请求在决策前已过期。',
       'incoming.moreDetails': '展开目录、大目录与排除项',
       'incoming.willBeExcluded': '不包含在当前选择中',
+      'incoming.duplicateTitleBadge': '同名工作区',
+      'incoming.duplicateTitles': '检测到同名工作区：{titles}。它们是不同的源目录，不是重复项，也不会合并；同名工作区只能选择一个，不同名工作区可以同时选择。请按“快照生成目录”选择正确的那一个。',
       'incoming.noWorkspaceSelected': '批准前至少选择一个工作区。',
       'incoming.listeningRequired': '接收已停止。请保持接收开启，决策才能回传给发起端。',
       'incoming.selectionPreview': '当前选择：{workspaces} 个工作区 · {size} · {files} 个文件 · {sessions} 个会话',
@@ -667,6 +1106,10 @@ window.__ModuleLoader__.load({
       'err.transferMismatch': '迁移任务标识与已批准计划不一致；请重新发送只读计划后再开始迁移。',
       'err.invalidStorageRoot': '请输入绝对暂存目录，且不能是磁盘根目录或插件数据目录本身。',
       'err.invalidStorageRoots': '暂存目录设置无效。',
+      'err.invalidSyncBackupRetention': '热备备份保留数量必须是 1 到 100 的整数。',
+      'err.invalidDirectoryKind': '只能打开插件数据、备份、快照暂存或接收暂存目录。',
+      'err.directoryUnavailable': '无法创建要浏览的目录，请检查所配置的目录是否可访问。',
+      'err.directoryOpenFailed': '系统文件管理器无法打开该目录。',
       'err.storageRootOverlap': '快照生成根目录和接收暂存根目录不能相同或互相包含。',
       'err.storageRootUnusable': '暂存目录无法创建或写入，请更换目录后重试。',
       'err.snapshotRootInsideSource': '快照生成暂存根目录不能位于待快照的工作区目录内；请在面板中更换后重试。',
@@ -702,7 +1145,8 @@ window.__ModuleLoader__.load({
       tampered_status: 'err.tampered',
       invalid_status: 'err.tampered',
       tampered_plan: 'err.tampered',
-      invalid_plan: 'err.tampered',
+      // invalid_plan carries a specific server-side validation label; keep
+      // that message visible instead of claiming the response was tampered.
       invalid_target_path: 'err.invalidTargetPath',
       unsafe_target_root: 'err.invalidTargetPath',
       target_inside_plugin_data: 'err.invalidTargetPath',
@@ -742,6 +1186,10 @@ window.__ModuleLoader__.load({
       storage_root_unusable: 'err.storageRootUnusable',
       snapshot_root_inside_source: 'err.snapshotRootInsideSource',
       transfer_root_inside_target: 'err.transferRootInsideTarget',
+      invalid_sync_backup_retention: 'err.invalidSyncBackupRetention',
+      invalid_directory_kind: 'err.invalidDirectoryKind',
+      directory_unavailable: 'err.directoryUnavailable',
+      directory_open_failed: 'err.directoryOpenFailed',
     }
 
     const CSS = `
@@ -765,6 +1213,7 @@ window.__ModuleLoader__.load({
 .dsh-lanm-title-block { min-width: 0; max-width: 800px; }
 .dsh-lanm-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .dsh-lanm-title { margin: 0; font-size: 22px; line-height: 1.25; font-weight: 650; letter-spacing: -0.01em; }
+.dsh-lanm-plugin-version { align-self: center; padding: 1px 6px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 650; line-height: 1.35; }
 .dsh-lanm-subtitle { margin: 8px 0 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
 .dsh-lanm-badge { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; max-width: 100%; padding: 2px 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 11px; line-height: 1.45; font-weight: 550; white-space: nowrap; background: var(--dsw-alias-bg-layer-1); }
 .dsh-lanm-badge-neutral { color: var(--dsw-alias-label-secondary); }
@@ -772,6 +1221,10 @@ window.__ModuleLoader__.load({
 .dsh-lanm-badge-success { color: var(--dsw-alias-state-success-primary); }
 .dsh-lanm-badge-warn { color: var(--dsw-alias-state-warn-primary); }
 .dsh-lanm-badge-error { color: var(--dsw-alias-state-error-primary); }
+/* Two persistent right-hand sync badges share one fixed grid so status text
+   changes never shift the card header indentation. */
+.dsh-lanm-sync-badges { display: grid; grid-template-columns: repeat(2, 124px); gap: 6px; align-items: center; flex: 0 0 auto; }
+.dsh-lanm-sync-badges > .dsh-lanm-badge { width: 100%; justify-content: center; box-sizing: border-box; }
 .dsh-lanm-alert { display: flex; align-items: flex-start; gap: 10px; padding: 11px 13px; margin-top: 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
 .dsh-lanm-alert strong { display: block; font-weight: 600; margin-bottom: 2px; }
 .dsh-lanm-alert-info { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l1)); }
@@ -781,6 +1234,16 @@ window.__ModuleLoader__.load({
 .dsh-lanm-alert-error { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 55%, var(--dsw-alias-border-l1)); color: var(--dsw-alias-state-error-primary); }
 .dsh-lanm-alert-icon { flex: 0 0 auto; margin-top: 2px; display: inline-flex; }
 .dsh-lanm-alert-body { min-width: 0; }
+.dsh-lanm-sync-warning-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 12px; align-items: stretch; }
+.dsh-lanm-sync-warning-row.is-paired { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dsh-lanm-sync-warning-row > .dsh-lanm-alert { margin-top: 0; }
+.dsh-lanm-sync-warning-row .dsh-lanm-alert-body { display: flex; flex-direction: column; gap: 2px; }
+.dsh-lanm-sync-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 35%, var(--dsw-alias-border-l1)); border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, var(--dsw-alias-bg-layer-1)); }
+.dsh-lanm-sync-summary-item { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid transparent; border-radius: 999px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12px; font-weight: 650; line-height: 1.25; }
+.dsh-lanm-sync-summary-item.is-counts { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 40%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); }
+.dsh-lanm-sync-summary-item.is-never { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); }
+.dsh-lanm-sync-summary-item.is-success { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-success-primary); }
+.dsh-lanm-sync-summary-item.is-progress { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); }
 .dsh-lanm-readonly { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); }
 .dsh-lanm-readonly span { color: var(--dsw-alias-label-secondary); }
 .dsh-lanm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-top: 16px; align-items: start; }
@@ -799,6 +1262,7 @@ window.__ModuleLoader__.load({
 .dsh-lanm-kv-label { min-width: 92px; }
 .dsh-lanm-kv-value { min-width: 0; color: var(--dsw-alias-label-primary); word-break: break-all; }
 .dsh-lanm-kv-row { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 3px 0; }
+.dsh-lanm-hardware-warn { margin: 6px 0 0; color: var(--dsw-alias-state-warn-primary); font-size: 12px; }
 .dsh-lanm-status-line { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-weight: 550; }
 .dsh-lanm-status-line.is-success { color: var(--dsw-alias-state-success-primary); }
 .dsh-lanm-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
@@ -871,6 +1335,11 @@ window.__ModuleLoader__.load({
 .dsh-lanm-dir-workspace { font-weight: 650; color: var(--dsw-alias-label-primary); }
 .dsh-lanm-storage-settings { margin-top: 10px; padding: 10px 11px; border: 1px solid var(--lanm-accent-border); border-radius: 10px; background: var(--dsw-alias-bg-base); display: flex; flex-direction: column; gap: 6px; }
 .dsh-lanm-storage-settings .dsh-lanm-btn-row { margin-top: 2px; }
+.dsh-lanm-retention-input { max-width: 150px; }
+.dsh-lanm-open-dir-list { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.dsh-lanm-open-dir-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.dsh-lanm-open-dir-path { flex: 1 1 170px; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+.dsh-lanm-sync-workspaces { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
 .dsh-lanm-table { margin-top: 6px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-base); overflow: hidden; }
 .dsh-lanm-table-scroll { max-height: 250px; overflow: auto; }
 .dsh-lanm-table-head, .dsh-lanm-table-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px 12px; padding: 6px 10px; font-size: 12px; }
@@ -908,6 +1377,21 @@ window.__ModuleLoader__.load({
 .dsh-lanm-decision { margin-top: 11px; padding: 10px 11px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-base); }
 .dsh-lanm-decision-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 600; }
 .dsh-lanm-decision p { margin: 4px 0 0; }
+.dsh-lanm-remove-zone { margin-top: 12px; padding: 11px 12px; border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l1)); border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 6%, var(--dsw-alias-bg-layer-1)); }
+.dsh-lanm-remove-zone-title { display: flex; align-items: center; gap: 6px; font-weight: 650; }
+.dsh-lanm-remove-zone-title svg { flex: 0 0 auto; color: var(--dsw-alias-state-warn-primary); }
+.dsh-lanm-remove-zone-meta { margin-top: 4px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.dsh-lanm-remove-pairs { display: flex; flex-direction: column; gap: 8px; margin-top: 9px; }
+.dsh-lanm-remove-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-base); }
+.dsh-lanm-remove-node { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12px; }
+.dsh-lanm-remove-node-role { color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 650; letter-spacing: 0.02em; }
+.dsh-lanm-remove-node strong { font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
+.dsh-lanm-remove-node .dsh-lanm-mono { overflow-wrap: anywhere; color: var(--dsw-alias-label-primary); }
+.dsh-lanm-remove-arrow { align-self: center; color: var(--dsw-alias-state-warn-primary); font-weight: 700; }
+.dsh-lanm-remove-pair-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 3px 12px; padding-top: 4px; border-top: 1px dashed var(--dsw-alias-border-l1); font-size: 11.5px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.dsh-lanm-remove-notes { margin: 9px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--dsw-alias-label-secondary); line-height: 1.55; }
+.dsh-lanm-remove-confirm { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; padding: 10px 11px; border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 55%, var(--dsw-alias-border-l1)); border-radius: 9px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 7%, var(--dsw-alias-bg-layer-1)); font-size: 12.5px; }
+.dsh-lanm-remove-confirm strong { font-weight: 650; color: var(--dsw-alias-state-error-primary); }
 .dsh-lanm-spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--dsw-alias-border-l2); border-top-color: var(--dsw-alias-brand-primary); border-radius: 50%; animation: dsh-lanm-spin 0.9s linear infinite; vertical-align: -2px; }
 .dsh-lanm-loading { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 42px 20px; color: var(--dsw-alias-label-secondary); }
 .dsh-lanm-job { margin-top: 10px; }
@@ -964,12 +1448,19 @@ window.__ModuleLoader__.load({
 .dsh-lanm-flow-lock { display: flex; align-items: flex-start; gap: 7px; margin-top: 10px; padding: 8px 11px; border: 1px solid color-mix(in srgb, var(--lanm-role) 50%, var(--dsw-alias-border-l1)); border-radius: 8px; background: var(--lanm-role-soft); color: var(--lanm-role); font-size: 12.5px; font-weight: 600; }
 .dsh-lanm-flow-lock svg { flex: 0 0 auto; margin-top: 2px; }
 .dsh-lanm-flow-unlocked { margin-top: 10px; padding: 8px 11px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 8px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; }
+.dsh-lanm-flow-direction { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; margin-top: 10px; padding: 8px 11px; border: 1px solid var(--lanm-accent-border); border-radius: 8px; background: var(--lanm-accent-soft); color: var(--lanm-accent); font-size: 12.5px; font-weight: 600; }
+.dsh-lanm-flow-direction svg { flex: 0 0 auto; }
+.dsh-lanm-flow-direction strong { font-weight: 700; }
+.dsh-lanm-session-feature { margin: 9px 0 0; padding-top: 9px; border-top: 1px solid var(--dsw-alias-border-l1); color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.65; }
+.dsh-lanm-peer-paused { display: flex; align-items: flex-start; gap: 7px; margin-top: 9px; padding: 8px 11px; border: 1px solid var(--lanm-accent-border); border-radius: 8px; background: var(--lanm-accent-soft); color: var(--lanm-accent); font-size: 12.5px; font-weight: 650; line-height: 1.55; }
+.dsh-lanm-peer-paused svg { flex: 0 0 auto; margin-top: 2px; }
 @keyframes dsh-lanm-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .dsh-lanm-spinner { animation: none; border-color: var(--dsw-alias-border-l2); border-top-color: var(--dsw-alias-brand-primary); } .dsh-lanm-progress-fill, .dsh-lanm-flow-node { transition: none; } }
 @media (max-width: 640px) {
   .dsh-lanm-root { padding: 16px 14px 40px; }
   .dsh-lanm-title { font-size: 20px; }
   .dsh-lanm-grid { grid-template-columns: minmax(0, 1fr); }
+  .dsh-lanm-sync-warning-row.is-paired { grid-template-columns: minmax(0, 1fr); }
   .dsh-lanm-workspace-body { padding-left: 14px; }
   .dsh-lanm-optionals { padding-left: 18px; }
   .dsh-lanm-field { flex-basis: 100%; }
@@ -979,6 +1470,8 @@ window.__ModuleLoader__.load({
   .dsh-lanm-role-peer { flex-basis: 100%; max-width: none; padding: 8px 0 0; border-top: 1px solid color-mix(in srgb, var(--lanm-role) 28%, var(--dsw-alias-border-l1)); border-left: 0; }
   .dsh-lanm-topflow-body { padding: 14px; }
   .dsh-lanm-guide-list { grid-template-columns: 1fr; }
+  .dsh-lanm-remove-pair { grid-template-columns: minmax(0, 1fr); }
+  .dsh-lanm-remove-arrow { justify-self: center; transform: rotate(90deg); }
 }
 `
 
@@ -1007,7 +1500,7 @@ window.__ModuleLoader__.load({
         return value
       }
       return {
-        state: () => call('state', {}),
+        state: options => call('state', { options: options || {} }),
         scan: () => call('scan', {}),
         startListening: input => call('startListening', { input }),
         stopListening: () => call('stopListening', {}),
@@ -1019,12 +1512,20 @@ window.__ModuleLoader__.load({
         approveRequest: (requestId, selection, pathMappings) => call('approveRequest', { requestId, selection, pathMappings }),
         rejectRequest: requestId => call('rejectRequest', { requestId }),
         stopPlan: () => call('stopPlan', {}),
-        sendRequest: pairingId => call('sendRequest', { pairingId }),
+        sendRequest: (pairingId, options) => call('sendRequest', { pairingId, ...(options ? { options } : {}) }),
         startMigration: requestId => call('startMigration', { requestId }),
         retryMigration: migrationId => call('retryMigration', { migrationId }),
         cancelMigration: migrationId => call('cancelMigration', { migrationId }),
         refresh: () => call('refresh', {}),
         setStorageRoots: input => call('setStorageRoots', { input }),
+        openDirectory: kind => call('openDirectory', { kind }),
+        startContinuousSync: requestId => call('startContinuousSync', { requestId }),
+        setSyncPaused: (syncId, paused) => call('setSyncPaused', { syncId, paused }),
+        removeSync: syncId => call('removeSync', { syncId }),
+        syncTickNow: () => call('syncTickNow', {}),
+        requestCutover: syncId => call('requestCutover', { syncId }),
+        setCutoverDecision: (syncId, approve) => call('setCutoverDecision', { syncId, approve }),
+        cancelCutover: syncId => call('cancelCutover', { syncId }),
       }
     }
 
@@ -1068,12 +1569,216 @@ window.__ModuleLoader__.load({
       return Number.isFinite(parsed) ? parsed : 0
     }
 
-    function deriveLocalFlow({ data, active, incomingPairings, outgoingPairings, trustedPairings, incomingRequests, outgoingRequests, transfers }) {
+    function deriveLocalFlow({ data, active, incomingPairings, outgoingPairings, trustedPairings, incomingRequests, outgoingRequests, transfers, sync }) {
       const findTransfer = request => {
         if (!request) return null
         return transfers.find(job => !job.flowDetached && (job.requestId === request.requestId
           || (request.transferId && job.jobId === request.transferId)
           || (request.plan && job.jobId === request.plan.migrationId))) || null
+      }
+      // Continuous standby, cutover and flipped standby are separate
+      // top-level workflows. When one is entered (or a sync proposal exists),
+      // the guide and chain switch to that feature instead of showing the
+      // one-shot Sender/Receiver chain.
+      const syncOut = sync?.outgoing || null
+      const syncIn = sync?.incoming || null
+      const newestSyncRequest = list => list.slice().sort((a, b) =>
+        flowTime(b.updatedAt || b.createdAt || b.receivedAt) - flowTime(a.updatedAt || a.createdAt || a.receivedAt))[0] || null
+      const syncSourceRequest = newestSyncRequest(outgoingRequests.filter(request => request.plan?.syncProposal))
+      const syncTargetRequest = newestSyncRequest(incomingRequests.filter(request => request.plan?.syncProposal && !request.transferId))
+      if (syncOut || syncIn || syncSourceRequest || syncTargetRequest) {
+        const liveCutover = new Set(['pending', 'approved', 'draining', 'finalizing', 'committing'])
+        const syncGuideSource = ['guide.syncSourceStep1', 'guide.syncSourceStep2', 'guide.syncSourceStep3', 'guide.syncSourceStep4']
+        const syncGuideTarget = ['guide.syncTargetStep1', 'guide.syncTargetStep2', 'guide.syncTargetStep3', 'guide.syncTargetStep4']
+        const cutoverGuideSource = ['guide.cutoverSourceStep1', 'guide.cutoverSourceStep2', 'guide.cutoverSourceStep3', 'guide.cutoverSourceStep4']
+        const cutoverGuideTarget = ['guide.cutoverTargetStep1', 'guide.cutoverTargetStep2', 'guide.cutoverTargetStep3', 'guide.cutoverTargetStep4']
+        const reverseGuideSource = ['guide.reverseSourceStep1', 'guide.reverseSourceStep2', 'guide.reverseSourceStep3', 'guide.reverseSourceStep4']
+        const reverseGuideTarget = ['guide.reverseTargetStep1', 'guide.reverseTargetStep2', 'guide.reverseTargetStep3', 'guide.reverseTargetStep4']
+        const modeHint = {
+          'sync-proposal-source': 'sync.hint.proposalSource',
+          'sync-proposal-target': 'sync.hint.proposalTarget',
+          'sync-source': 'sync.hint.syncSource',
+          'sync-target': 'sync.hint.syncTarget',
+          'cutover-source': 'sync.hint.cutoverSource',
+          'cutover-target': 'sync.hint.cutoverTarget',
+          'reverse-source': 'sync.hint.reverseSource',
+          'reverse-target': 'sync.hint.reverseTarget',
+        }
+        const step = (labelKey, state) => ({ labelKey, state })
+        const syncFlow = ({ role, roleLabelKey, roleDescKey, peer, request, steps, guideTitleKey, guideKeys, lockNoteKey, error, locked, mode }) => ({
+          role,
+          locked: locked !== false,
+          finished: false,
+          roleLabelKey,
+          roleDescKey,
+          peer: peer || '',
+          request: request || null,
+          transfer: null,
+          steps,
+          syncMode: true,
+          // A real relationship (outgoing or incoming) is managed through the
+          // sync pause/remove controls; the one-shot Stop plan button cannot
+          // stop it and the server rejects that action with sync_active.
+          hasSyncRelationship: Boolean(syncOut || syncIn),
+          mode,
+          guideTitleKey,
+          guideKeys,
+          guideHintKey: modeHint[mode] || 'sync.roleHint',
+          lockNoteKey,
+          ...(error ? { error } : {}),
+        })
+        if (syncOut) {
+          const peer = syncOut.target?.name || syncOut.targetDevice || ''
+          const cut = syncOut.cutover
+          const receipt = syncOut.cutoverReceipt
+          if (receipt && !cut) {
+            const reversed = flowTime(syncOut.lastSuccessAt) > flowTime(receipt.completedAt)
+            const reverseState = syncOut.flipPending === true ? 'pending' : (reversed ? 'done' : 'current')
+            return syncFlow({
+              role: 'sender', roleLabelKey: 'sync.roleSourceAfterFlip', roleDescKey: 'sync.roleSourceAfterFlipDesc',
+              peer, steps: [
+                step('flow.step.pair', 'done'),
+                step('flow.step.establishStandby', 'done'),
+                step('flow.step.directionFlipped', 'done'),
+                step('flow.step.reverseSync', reverseState),
+                step('flow.step.rollbackReady', reverseState === 'done' ? 'current' : 'pending'),
+              ],
+              guideTitleKey: 'guide.reverseTitle', guideKeys: reverseGuideSource, lockNoteKey: 'sync.lockSource',
+              locked: true, mode: 'reverse-source',
+            })
+          }
+          if (cut) {
+            let approveState = 'pending'
+            let finalState = 'pending'
+            if (cut.state === 'pending') approveState = 'current'
+            else if (['approved', 'draining', 'finalizing', 'committing'].includes(cut.state)) {
+              approveState = 'done'
+              finalState = 'current'
+            } else if (cut.state === 'rejected') approveState = 'error'
+            else if (cut.state === 'failed') {
+              approveState = cut.decidedAt || cut.drainStartedAt ? 'done' : 'pending'
+              finalState = 'error'
+            }
+            const error = cut.state === 'rejected'
+              ? { key: 'sync.cutover.rejectedSource', params: {} }
+              : cut.state === 'failed'
+                ? { key: 'sync.cutover.failedSource', params: { message: cut.lastError?.message || '' } }
+                : null
+            return syncFlow({
+              role: 'sender', roleLabelKey: 'sync.roleSource', roleDescKey: 'sync.roleSourceDesc', peer, error,
+              steps: [
+                step('flow.step.pair', 'done'),
+                step('flow.step.continuousStandby', 'done'),
+                step('flow.step.requestCutover', 'done'),
+                step('flow.step.targetTakeover', approveState),
+                step('flow.step.finalSyncFlip', finalState),
+              ],
+              guideTitleKey: 'guide.cutoverTitle', guideKeys: cutoverGuideSource, lockNoteKey: 'sync.lockSource',
+              locked: liveCutover.has(cut.state), mode: 'cutover-source',
+            })
+          }
+          const synced = syncOut.status === 'synced'
+          return syncFlow({
+            role: 'sender', roleLabelKey: 'sync.roleSource', roleDescKey: 'sync.roleSourceDesc', peer,
+            steps: [
+              step('flow.step.pair', 'done'),
+              step('flow.step.establishStandby', 'done'),
+              step('flow.step.continuousStandby', syncOut.lastError ? 'error' : (synced ? 'done' : 'current')),
+              step('flow.step.requestCutover', !syncOut.lastError && synced ? 'current' : 'pending'),
+              step('flow.step.targetTakeover', 'pending'),
+            ],
+            guideTitleKey: 'guide.syncTitle', guideKeys: syncGuideSource, lockNoteKey: 'sync.lockSource',
+            locked: true, mode: 'sync-source',
+          })
+        }
+        if (syncIn) {
+          const peer = typeof syncIn.sourceDevice === 'string' ? syncIn.sourceDevice : (syncIn.sourceDevice?.name || '')
+          const cut = syncIn.cutover
+          const receipt = syncIn.cutoverReceipt
+          if (receipt && !cut) {
+            const fenceState = syncIn.fenceActive === true ? 'done' : (syncIn.fenced ? 'current' : 'error')
+            return syncFlow({
+              role: 'receiver', roleLabelKey: 'sync.roleTargetFenced', roleDescKey: 'sync.roleTargetFencedDesc', peer,
+              steps: [
+                step('flow.step.pair', 'done'),
+                step('flow.step.establishStandby', 'done'),
+                step('flow.step.directionFlipped', 'done'),
+                step('flow.step.oldSourceFenced', fenceState),
+                step('flow.step.reverseStandby', fenceState === 'done' ? 'current' : 'pending'),
+              ],
+              guideTitleKey: 'guide.reverseTitle', guideKeys: reverseGuideTarget, lockNoteKey: 'sync.lockTarget',
+              error: syncIn.fenceError ? { key: 'sync.fencedError', params: { message: syncIn.fenceError } } : null,
+              locked: true, mode: 'reverse-target',
+            })
+          }
+          if (cut && ['pending', 'approved', 'rejected'].includes(cut.state)) {
+            const approveState = cut.state === 'pending' ? 'current' : (cut.state === 'approved' ? 'done' : 'error')
+            const finalState = cut.state === 'approved' ? 'current' : 'pending'
+            return syncFlow({
+              role: 'receiver', roleLabelKey: 'sync.roleTarget', roleDescKey: 'sync.roleTargetDesc', peer,
+              steps: [
+                step('flow.step.pair', 'done'),
+                step('flow.step.establishStandby', 'done'),
+                step('flow.step.receiveCutover', 'done'),
+                step('flow.step.approveTakeover', approveState),
+                step('flow.step.awaitFinalSync', finalState),
+              ],
+              guideTitleKey: 'guide.cutoverTitle', guideKeys: cutoverGuideTarget, lockNoteKey: 'sync.lockTarget',
+              error: cut.state === 'rejected' ? { key: 'sync.cutover.rejectedTarget', params: {} } : null,
+              locked: liveCutover.has(cut.state), mode: 'cutover-target',
+            })
+          }
+          const receiving = syncIn.status === 'receiving'
+          return syncFlow({
+            role: 'receiver', roleLabelKey: 'sync.roleTarget', roleDescKey: 'sync.roleTargetDesc', peer,
+            steps: [
+              step('flow.step.pair', 'done'),
+              step('flow.step.establishStandby', 'done'),
+              step('flow.step.receiveContinuous', receiving ? 'current' : 'done'),
+              step('flow.step.keepStandby', receiving ? 'pending' : 'current'),
+              step('flow.step.awaitCutover', 'pending'),
+            ],
+            guideTitleKey: 'guide.syncTitle', guideKeys: syncGuideTarget, lockNoteKey: 'sync.lockTarget',
+            locked: true, mode: 'sync-target',
+          })
+        }
+        if (syncSourceRequest) {
+          const status = syncSourceRequest.status
+          const approvedState = status === 'pending_target' ? 'current'
+            : status === 'approved' ? 'done'
+              : (status === 'rejected' || status === 'expired') ? 'error' : 'pending'
+          const active = status === 'pending_target' || status === 'approved'
+          return syncFlow({
+            role: 'sender', roleLabelKey: 'sync.roleSource', roleDescKey: 'sync.roleSourceDesc',
+            peer: syncSourceRequest.target?.device?.name || '', request: syncSourceRequest,
+            steps: [
+              step('flow.step.pair', 'done'),
+              step('flow.step.sendSyncProposal', 'done'),
+              step('flow.step.syncApproved', approvedState),
+              step('flow.step.startStandby', status === 'approved' ? 'current' : 'pending'),
+              step('flow.step.standbyEstablished', 'pending'),
+            ],
+            guideTitleKey: 'guide.syncTitle', guideKeys: syncGuideSource, lockNoteKey: 'sync.lockSource',
+            locked: active, mode: 'sync-proposal-source',
+          })
+        }
+        const status = syncTargetRequest.status
+        const approveState = status === 'awaiting_user' ? 'current'
+          : status === 'approved' ? 'done'
+            : (status === 'rejected' || status === 'expired') ? 'error' : 'pending'
+        return syncFlow({
+          role: 'receiver', roleLabelKey: 'sync.roleTarget', roleDescKey: 'sync.roleTargetDesc',
+          peer: syncTargetRequest.plan?.senderDevice?.name || '', request: syncTargetRequest,
+          steps: [
+            step('flow.step.listenPair', 'done'),
+            step('flow.step.receiveSyncProposal', 'done'),
+            step('flow.step.approveSync', approveState),
+            step('flow.step.awaitSyncStart', status === 'approved' ? 'current' : 'pending'),
+            step('flow.step.standbyEstablished', 'pending'),
+          ],
+          guideTitleKey: 'guide.syncTitle', guideKeys: syncGuideTarget, lockNoteKey: 'sync.lockTarget',
+          locked: status === 'awaiting_user' || status === 'approved', mode: 'sync-proposal-target',
+        })
       }
       const flows = []
       for (const request of outgoingRequests) {
@@ -1350,6 +2055,13 @@ window.__ModuleLoader__.load({
           if (status === 'cancelled') return 'neutral'
           return 'warn'
         }
+        function syncTone(status) {
+          if (status === 'synced' || status === 'ready') return 'success'
+          if (status === 'blocked' || status === 'offline') return 'error'
+          if (status === 'syncing' || status === 'retrying' || status === 'dirty' || status === 'receiving') return 'warn'
+          if (status === 'paused' || status === 'waiting') return 'neutral'
+          return 'neutral'
+        }
         function progressPercent(progress, totals) {
           const bytesTotal = Number(progress?.bytesTotal) > 0 ? Number(progress.bytesTotal) : Number(totals?.bytes) > 0 ? Number(totals.bytes) : 0
           if (bytesTotal > 0) {
@@ -1371,15 +2083,34 @@ window.__ModuleLoader__.load({
         function errorFrom(caught) {
           return { code: caught && caught.code ? caught.code : 'operation_failed', message: caught && caught.message ? caught.message : '' }
         }
+        function duplicateWorkspaceTitles(plan) {
+          const counts = new Map()
+          for (const workspace of plan.workspaces || []) {
+            const title = String(workspace.title || '')
+            counts.set(title, (counts.get(title) || 0) + 1)
+          }
+          return [...counts].filter(([, count]) => count > 1).map(([title]) => title)
+        }
+        function incomingRequestKind(request) {
+          if (request && request.plan && request.plan.syncProposal) return 'sync'
+          if (request && request.plan && (request.plan.workspaces || []).some(workspace => workspace.returnSync && workspace.returnSync.version === 1)) return 'return'
+          return 'migration'
+        }
         function defaultSelectionFor(request) {
           const defaults = {}
+          const continuous = Boolean(request.plan.syncProposal)
+          const firstWorkspaceId = continuous && request.plan.workspaces[0] ? request.plan.workspaces[0].workspaceId : null
+          // Never pre-select a continuous-sync source when the proposal has
+          // duplicate titles: the default could silently pick the wrong root.
+          const ambiguousDefaults = continuous && duplicateWorkspaceTitles(request.plan).length > 0
           for (const workspace of request.plan.workspaces) {
             const optional = (workspace.optionalEntries || []).filter(entry => {
               const directory = workspace.directories[entry.directoryIndex]
               const top = directory && (directory.topLevel || []).find(item => item.relativePath === entry.relativePath)
               return top && top.defaultSelected === true
             }).map(entry => entry.key)
-            defaults[workspace.workspaceId] = { included: true, optional, sessions: false }
+            const selected = !continuous || (!ambiguousDefaults && workspace.workspaceId === firstWorkspaceId)
+            defaults[workspace.workspaceId] = { included: selected, optional: selected ? optional : [], sessions: selected && continuous }
           }
           return defaults
         }
@@ -1388,6 +2119,7 @@ window.__ModuleLoader__.load({
           let bytes = 0
           let files = 0
           let sessions = 0
+          let workspacesWithSessions = 0
           for (const workspace of plan.workspaces) {
             const choice = selection[workspace.workspaceId]
             if (!choice || choice.included !== true) continue
@@ -1402,9 +2134,10 @@ window.__ModuleLoader__.load({
             }
             if (choice.sessions === true && workspace.history && Array.isArray(workspace.history.rootSessionIds)) {
               sessions += workspace.history.rootSessionIds.length
+              if (workspace.history.rootSessionIds.length > 0) workspacesWithSessions += 1
             }
           }
-          return { workspaces, bytes, files, sessions }
+          return { workspaces, bytes, files, sessions, workspacesWithSessions, missingSessions: workspaces - workspacesWithSessions }
         }
 
         function Stat(props) {
@@ -1488,7 +2221,7 @@ window.__ModuleLoader__.load({
         }
 
         function WorkspaceChoice(props) {
-          const { workspace, interactive, selected, targetChecks, disabled, showTargetPath, targetPath } = props
+          const { workspace, interactive, selected, targetChecks, disabled, showTargetPath, targetPath, lockSessions, sourceDeviceName, localDeviceName, duplicateTitle } = props
           const t = translate
           const included = interactive ? !!(selected && selected.included) : selected.included
           const optional = interactive ? (selected && Array.isArray(selected.optional) ? selected.optional : []) : (selected.optional || [])
@@ -1511,13 +2244,14 @@ window.__ModuleLoader__.load({
                   onClick: interactive && !disabled ? event => { if (event.target.tagName !== 'INPUT') props.onToggleWorkspace(!included) } : undefined,
                 },
                   h('span', null, workspace.title),
+                  duplicateTitle ? h(Badge, { tone: 'warn' }, t('incoming.duplicateTitleBadge')) : null,
                   workspace.gitRepository ? h(Badge, { tone: 'neutral' }, t('inventory.git')) : null,
                   !included ? h(Badge, { tone: 'neutral' }, t('incoming.willBeExcluded')) : null),
                 h('div', { className: 'dsh-lanm-dir-row' },
                   h('span', { className: 'dsh-lanm-dir-label' }, t('dirs.snapshotSource')),
                   h('span', { className: 'dsh-lanm-dir-note' }, t('dirs.senderSide')),
                   h('span', { className: 'dsh-lanm-choice-path dsh-lanm-dir-value dsh-lanm-mono' },
-                    workspace.directories.map(directory => directory.path).join(' · ') || (primary ? primary.path : ''))),
+                    `${sourceDeviceName ? `${sourceDeviceName} · ` : ''}${workspace.directories.map(directory => directory.path).join(' · ') || (primary ? primary.path : '')}`)),
                 workspace.returnSync && workspace.returnSync.version === 1
                   ? h('div', { className: 'dsh-lanm-hint' }, t('incoming.returnSource')) : null,
                 h('div', { className: 'dsh-lanm-choice-stats' },
@@ -1531,7 +2265,7 @@ window.__ModuleLoader__.load({
                     return h('span', { key: directory.path, className: check.exists && check.isDirectory ? 'dsh-lanm-muted' : '' }, `· ${label}`)
                   })),
                 interactive && showTargetPath && included ? h('label', { className: 'dsh-lanm-target-field' },
-                  h('span', { className: 'dsh-lanm-field-label dsh-lanm-dir-label' }, `${t('dirs.snapshotReceive')} · ${t('incoming.targetPath')}`),
+                  h('span', { className: 'dsh-lanm-field-label dsh-lanm-dir-label' }, `${localDeviceName ? `${localDeviceName} · ` : ''}${t('dirs.snapshotReceive')} · ${t('incoming.targetPath')}`),
                   h('input', {
                     className: 'dsh-lanm-input dsh-lanm-mono dsh-lanm-input-highlight', type: 'text', value: targetPath || '',
                     placeholder: t('incoming.targetPathPlaceholder'), disabled: disabled || !!(workspace.returnSync && workspace.returnSync.version === 1), autoComplete: 'off', spellCheck: false,
@@ -1540,7 +2274,7 @@ window.__ModuleLoader__.load({
                   })) : null,
                 interactive && showTargetPath && included && historyRootCount > 0 ? h('label', { className: 'dsh-lanm-optional-row', style: { padding: '9px 0 0 0', alignItems: 'flex-start' } },
                   h('input', {
-                    type: 'checkbox', className: 'dsh-lanm-checkbox', checked: sessions, disabled: disabled || !included,
+                    type: 'checkbox', className: 'dsh-lanm-checkbox', checked: sessions, disabled: disabled || !included || lockSessions === true,
                     onChange: event => props.onToggleSessions(event.target.checked),
                     'aria-label': `${t('incoming.includeSessions', { count: formatNumber(historyRootCount) })} — ${workspace.title}`,
                   }),
@@ -1607,8 +2341,11 @@ window.__ModuleLoader__.load({
           const [targetPaths, setTargetPaths] = useState({})
           const [snapshotsRootDraft, setSnapshotsRootDraft] = useState('')
           const [transfersRootDraft, setTransfersRootDraft] = useState('')
-          const [localeTick, setLocaleTick] = useState(0)
+  const [syncBackupRetentionDraft, setSyncBackupRetentionDraft] = useState('')
+  const [localeTick, setLocaleTick] = useState(0)
+  const [removeConfirmSyncId, setRemoveConfirmSyncId] = useState('')
           const alive = useRef(true)
+          const rootRef = useRef(null)
 
           useEffect(() => {
             alive.current = true
@@ -1627,12 +2364,31 @@ window.__ModuleLoader__.load({
             let cancelled = false
             let timer = null
             let inFlight = false
+            let visible = true
+            let observer = null
             async function poll() {
               if (cancelled || inFlight) return
+              if (!visible) return
               inFlight = true
+              let timeoutId = null
               try {
-                const next = await api.state()
+                // A long target-side session apply can block DSH's event loop
+                // for a while. Never let one unanswered state poll wedge the
+                // loop forever; retry so the panel catches up automatically.
+                const next = await Promise.race([
+                  api.state({
+                    includeInventory: false,
+                    inventoryFinishedAt: cachedInventory?.finishedAt ?? null,
+                  }),
+                  new Promise(resolve => {
+                    timeoutId = setTimeout(() => resolve(null), 8000)
+                  }),
+                ])
+                if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null }
                 if (cancelled) return
+                if (next === null) return
+                if (next.inventory === undefined) next.inventory = cachedInventory
+                else cachedInventory = next.inventory ?? null
                 setData(next)
                 setLoadError(previous => previous === null ? previous : null)
               } catch (caught) {
@@ -1641,12 +2397,34 @@ window.__ModuleLoader__.load({
                 setLoadError(previous =>
                   previous && previous.code === nextError.code && previous.message === nextError.message ? previous : nextError)
               } finally {
+                if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null }
                 inFlight = false
-                if (!cancelled) timer = setTimeout(poll, 1000)
+                if (!cancelled && visible) timer = setTimeout(poll, 1000)
+                else timer = null
               }
             }
             poll()
-            return () => { cancelled = true; if (timer !== null) clearTimeout(timer) }
+            const node = rootRef.current
+            if (node && typeof IntersectionObserver === 'function') {
+              observer = new IntersectionObserver(entries => {
+                const nextVisible = entries.some(entry => entry.isIntersecting)
+                if (nextVisible === visible) return
+                visible = nextVisible
+                if (visible && !cancelled) {
+                  if (timer !== null) { clearTimeout(timer); timer = null }
+                  if (!inFlight) poll()
+                } else if (timer !== null) {
+                  clearTimeout(timer)
+                  timer = null
+                }
+              }, { threshold: 0.01 })
+              observer.observe(node)
+            }
+            return () => {
+              cancelled = true
+              if (timer !== null) clearTimeout(timer)
+              if (observer) observer.disconnect()
+            }
           }, [])
 
           useEffect(() => {
@@ -1715,7 +2493,10 @@ window.__ModuleLoader__.load({
             if (!data || !data.paths) return
             setSnapshotsRootDraft(previous => previous || data.paths.snapshotsDir || '')
             setTransfersRootDraft(previous => previous || data.paths.transfersDir || '')
-          }, [data && data.paths ? `${data.paths.snapshotsDir}|${data.paths.transfersDir}` : ''])
+            setSyncBackupRetentionDraft(previous => previous || String(data.paths.syncBackupRetention ?? data.paths.defaultSyncBackupRetention ?? 10))
+          }, [data && data.paths
+            ? `${data.paths.snapshotsDir}|${data.paths.transfersDir}|${data.paths.syncBackupRetention}`
+            : ''])
 
           async function runAction(id, operation, successNotice, onSuccess) {
             if (busy) return
@@ -1725,11 +2506,15 @@ window.__ModuleLoader__.load({
             try {
               const next = await operation()
               if (!alive.current) return
-              if (next) setData(next)
+              if (next) {
+                if (next.inventory === undefined) next.inventory = cachedInventory
+                else cachedInventory = next.inventory ?? null
+                setData(next)
+              }
               if (successNotice) setNotice(successNotice)
               if (onSuccess) onSuccess(next)
             } catch (caught) {
-              if (alive.current) setActionError(errorFrom(caught))
+              if (alive.current) setActionError({ ...errorFrom(caught), action: id })
             } finally {
               if (alive.current) setBusy('')
             }
@@ -1753,12 +2538,18 @@ window.__ModuleLoader__.load({
             runAction('storageRoots', () => api.setStorageRoots({
               snapshotsRoot: snapshotsRootDraft.trim(),
               transfersRoot: transfersRootDraft.trim(),
+              syncBackupRetention: Number(syncBackupRetentionDraft),
             }), 'notice.storageRootsSaved', next => {
               if (next && next.paths) {
                 setSnapshotsRootDraft(next.paths.snapshotsDir || '')
                 setTransfersRootDraft(next.paths.transfersDir || '')
+                setSyncBackupRetentionDraft(String(next.paths.syncBackupRetention ?? 10))
               }
             })
+          }
+
+          function openDirectoryEntry(kind) {
+            runAction(`directory:${kind}`, () => api.openDirectory(kind), 'notice.directoryOpened')
           }
 
           function copyCode() {
@@ -1780,6 +2571,26 @@ window.__ModuleLoader__.load({
             setSelections(previous => {
               const current = previous[requestId] || {}
               const workspace = current[workspaceId] || { included: true, optional: [], sessions: false }
+              const request = (data && data.incomingRequests ? data.incomingRequests : []).find(item => item.requestId === requestId)
+              if (request && request.plan && request.plan.syncProposal) {
+                const clicked = request.plan.workspaces.find(candidate => candidate.workspaceId === workspaceId)
+                const clickedTitle = String(clicked?.title || '')
+                const next = { ...current }
+                for (const candidate of request.plan.workspaces) {
+                  const id = candidate.workspaceId
+                  const existing = next[id] || { included: false, optional: [], sessions: false }
+                  const sameTitle = String(candidate.title || '') === clickedTitle
+                  const selected = id === workspaceId
+                    ? checked === true
+                    : (checked === true && sameTitle ? false : existing.included === true)
+                  next[id] = {
+                    included: selected,
+                    optional: selected ? (existing.optional || []) : [],
+                    sessions: selected,
+                  }
+                }
+                return { ...previous, [requestId]: next }
+              }
               return {
                 ...previous,
                 [requestId]: {
@@ -1796,6 +2607,8 @@ window.__ModuleLoader__.load({
 
           function toggleSessions(requestId, workspaceId, checked) {
             setSelections(previous => {
+              const request = (data && data.incomingRequests ? data.incomingRequests : []).find(item => item.requestId === requestId)
+              if (request && request.plan && request.plan.syncProposal) return previous
               const current = previous[requestId] || {}
               const workspace = current[workspaceId] || { included: true, optional: [], sessions: false }
               return {
@@ -1862,7 +2675,7 @@ window.__ModuleLoader__.load({
 
           const style = h('style', null, CSS)
           if (!data) {
-            return h('div', { className: 'dsh-lanm-root' }, style,
+            return h('div', { className: 'dsh-lanm-root', ref: rootRef }, style,
               h('div', { className: 'dsh-lanm-header' },
                 h('div', { className: 'dsh-lanm-title-block' },
                   h('div', { className: 'dsh-lanm-title-row' },
@@ -1893,19 +2706,25 @@ window.__ModuleLoader__.load({
             })
           const outgoingRequests = [...(data.outgoingRequests || [])]
             .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+          const syncState = data.sync || {}
+          const syncOutgoing = syncState.outgoing || null
+          const syncIncoming = syncState.incoming || null
+          const syncActive = Boolean(syncOutgoing || syncIncoming)
           const transfers = [...(data.transfers || [])]
             .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
           const quiesce = data.quiesce || null
           const inventory = data.inventory
           const localFlow = deriveLocalFlow({
             data, active, incomingPairings, outgoingPairings, trustedPairings,
-            incomingRequests, outgoingRequests, transfers,
+            incomingRequests, outgoingRequests, transfers, sync: syncState,
           })
           const localFlowRoleLabel = t(localFlow.roleLabelKey)
           const localFlowRoleDesc = t(localFlow.roleDescKey)
           const senderLocked = localFlow.locked && localFlow.role === 'sender'
           const receiverLocked = localFlow.locked && localFlow.role === 'receiver'
-          const roleLockNote = senderLocked ? t('flow.lockSender') : receiverLocked ? t('flow.lockReceiver') : ''
+          const roleLockNote = localFlow.lockNoteKey
+            ? t(localFlow.lockNoteKey)
+            : (senderLocked ? t('flow.lockSender') : receiverLocked ? t('flow.lockReceiver') : '')
           const roleUnlockedNote = localFlow.finished ? t('flow.unlocked') : ''
           const oppositeRoleTitle = receiverLocked ? t('flow.lockReceiver') : senderLocked ? t('flow.lockSender') : undefined
           const lastReset = data.lastReset || null
@@ -1929,6 +2748,9 @@ window.__ModuleLoader__.load({
           } else if (localFlow.request && (localFlow.request.status === 'rejected' || localFlow.request.status === 'expired')) {
             flowError = localFlow.request.status === 'rejected' ? t('flow.planRejected') : t('flow.planExpired')
           }
+          if (localFlow.error) flowError = t(localFlow.error.key, localFlow.error.params || {})
+          const guideTitleKey = localFlow.guideTitleKey || 'guide.title'
+          const guideKeys = localFlow.guideKeys || [1, 2, 3, 4].map(index => `guide.step${index}`)
           const topFlowSection = h('section', {
             className: `dsh-lanm-card dsh-lanm-topflow is-${localFlow.role}`,
             'aria-label': t('guide.title'),
@@ -1949,16 +2771,22 @@ window.__ModuleLoader__.load({
                   h('div', null, lastResetText))
               : null,
             h('div', { className: 'dsh-lanm-guide-head' },
-              h('h2', { className: 'dsh-lanm-card-title' }, t('guide.title')),
-              h('span', { className: 'dsh-lanm-hint dsh-lanm-guide-hint' }, t('flow.roleHint'))),
+              h('h2', { className: 'dsh-lanm-card-title' }, t(guideTitleKey)),
+              h('span', { className: 'dsh-lanm-hint dsh-lanm-guide-hint' }, t(localFlow.guideHintKey || 'flow.roleHint'))),
             h('ol', { className: 'dsh-lanm-guide-list' },
-              [1, 2, 3, 4].map(index => h('li', { key: `guide-${index}` }, t(`guide.step${index}`)))),
+              guideKeys.map((key, index) => h('li', { key: `guide-${index}` }, t(key)))),
+            localFlow.syncMode
+              ? h('div', { className: 'dsh-lanm-flow-direction', role: 'note' },
+                  h(Icon, { name: 'refresh', size: 14 }),
+                  h('span', null, t('sync.flowDirection')),
+                  h('strong', null, t(localFlow.role === 'sender' ? 'sync.direction.localToPeer' : 'sync.direction.peerToLocal')))
+              : null,
             h('div', { className: 'dsh-lanm-divider' }),
             h('div', { className: 'dsh-lanm-flow-head' },
               h('h2', { className: 'dsh-lanm-card-title' }, t('flow.current')),
               h('div', { className: 'dsh-lanm-flow-head-right' },
                 h('span', { className: 'dsh-lanm-hint dsh-lanm-flow-role-note' }, `${t('flow.roleLabel')}: ${localFlowRoleLabel}`),
-                hasPanelState
+                hasPanelState && !localFlow.hasSyncRelationship
                   ? h('button', {
                       type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-danger',
                       disabled: stopPlanDisabled, title: stopPlanTitle,
@@ -1990,6 +2818,73 @@ window.__ModuleLoader__.load({
               : roleUnlockedNote ? h('div', { className: 'dsh-lanm-flow-unlocked' }, roleUnlockedNote) : null,
             flowError ? h('div', { className: 'dsh-lanm-flow-alert', role: 'status' }, flowError) : null))
 
+          const directoryRows = data && data.paths ? [
+            { kind: 'data', labelKey: 'local.dataDirLabel', directory: data.paths.dataDir },
+            { kind: 'backups', labelKey: 'local.backupsDirLabel', directory: data.paths.backupsDir },
+            { kind: 'snapshots', labelKey: 'local.snapshotsDirLabel', directory: data.paths.snapshotsDir },
+            { kind: 'transfers', labelKey: 'local.transfersDirLabel', directory: data.paths.transfersDir },
+          ].filter(item => typeof item.directory === 'string' && item.directory).map(item =>
+            h('div', { className: 'dsh-lanm-open-dir-row', key: item.kind },
+              h('span', { className: 'dsh-lanm-dir-label' }, t(item.labelKey)),
+              h('span', { className: 'dsh-lanm-dir-value dsh-lanm-mono dsh-lanm-open-dir-path', title: item.directory }, item.directory),
+              h('button', {
+                type: 'button', className: 'dsh-lanm-btn', disabled: !!busy,
+                'aria-label': `${t('actions.openDir')} ${t(item.labelKey)}`,
+                onClick: () => openDirectoryEntry(item.kind),
+              }, busy === `directory:${item.kind}` ? t('actions.working') : t('actions.openDir')))) : []
+
+          // Keep the idle layout unchanged. Once a receiving/pairing flow is
+          // active, both pairing directions are presented next to each other.
+          const pairLayoutIntegrated = active || localFlow.locked || pendingPairings.length > 0
+          const listenActionButton = active
+            ? h('button', {
+                type: 'button', className: 'dsh-lanm-btn',
+                onClick: () => runAction('stop', () => api.stopListening(), 'notice.stopped'),
+                disabled: !!busy || receiverLocked,
+                title: receiverLocked ? t('flow.lockReceiver') : undefined,
+              }, busy === 'stop' ? t('actions.working') : t('actions.stopListening'))
+            : h('button', {
+                type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary dsh-lanm-btn-highlight',
+                disabled: !!busy || interfaces.length === 0 || senderLocked,
+                title: senderLocked ? t('flow.lockSender') : undefined,
+                onClick: () => runAction('listen', () => api.startListening({ host: selectedInterface, port: Number(listenPort) }), 'notice.listening'),
+              }, busy === 'listen' ? t('actions.working') : t('actions.startListening'))
+
+          const localListening = active
+              ? h('div', null,
+                  h('div', { className: 'dsh-lanm-status-line is-success' },
+                    h('span', { className: 'dsh-lanm-dot' }),
+                    h('span', null, t('local.listeningAt', { address: `${listener.host}:${listener.port}` }))),
+                  h('div', { className: 'dsh-lanm-hint' }, listener.discoveryActive ? t('local.discoveryOn') : t('local.discoveryHint')),
+                  listener.discoveryError ? h('div', { className: 'dsh-lanm-hint' }, listener.discoveryError) : null,
+                  h('div', { className: 'dsh-lanm-code-box' },
+                    h('div', { className: 'dsh-lanm-field-label' }, t('local.pairingCode')),
+                    h('div', { className: 'dsh-lanm-code' }, listener.pairingCode || '—'),
+                    h('div', { className: 'dsh-lanm-hint' }, t('local.pairingCodeHint')),
+                    listener.pairingCodeExpiresAt ? h('div', { className: 'dsh-lanm-hint' }, t('local.codeExpires', { time: formatClock(listener.pairingCodeExpiresAt) })) : null,
+                    h('div', { className: 'dsh-lanm-btn-row' },
+                      h('button', { type: 'button', className: 'dsh-lanm-btn', onClick: copyCode, disabled: !listener.pairingCode }, t('actions.copyCode')),
+                      h('button', { type: 'button', className: 'dsh-lanm-btn', onClick: () => runAction('rotate', () => api.rotatePairingCode(), 'notice.codeRotated'), disabled: !!busy }, busy === 'rotate' ? t('actions.working') : t('actions.rotateCode')))),
+                  pairLayoutIntegrated ? null : h('div', { className: 'dsh-lanm-btn-row' }, listenActionButton))
+              : h('div', null,
+                  h('p', { className: 'dsh-lanm-hint' }, t('local.listenHint')),
+                  h('div', { className: 'dsh-lanm-row' },
+                    h('label', { className: 'dsh-lanm-field' },
+                      h('span', { className: 'dsh-lanm-field-label' }, t('local.interface')),
+                      interfaces.length > 0 ? h('select', {
+                        className: 'dsh-lanm-select', value: selectedInterface, disabled: !!busy,
+                        onChange: event => setSelectedInterface(event.target.value),
+                      },
+                        interfaces.map(item => h('option', { key: `${item.name}-${item.address}`, value: item.address },
+                          `${item.name} — ${item.address}`))) : h('div', { className: 'dsh-lanm-hint' }, t('local.noInterfaces'))),
+                    h('label', { className: 'dsh-lanm-field is-narrow' },
+                      h('span', { className: 'dsh-lanm-field-label' }, t('local.port')),
+                      h('input', {
+                        className: 'dsh-lanm-input', type: 'number', min: 1024, max: 65535, inputMode: 'numeric',
+                        value: listenPort, disabled: !!busy, onChange: event => setListenPort(event.target.value),
+                      })),
+                    pairLayoutIntegrated ? null : listenActionButton))
+
           const localCard = h('div', { className: 'dsh-lanm-card' },
             h('div', { className: 'dsh-lanm-card-head' },
               h('div', null,
@@ -2002,7 +2897,13 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, data.device.fingerprint)),
               h('div', { className: 'dsh-lanm-kv-row' },
                 h('span', { className: 'dsh-lanm-kv-label' }, t('local.platform')),
-                h('span', { className: 'dsh-lanm-kv-value' }, platformLabel(data.device.platform)))),
+                h('span', { className: 'dsh-lanm-kv-value' }, platformLabel(data.device.platform))),
+              h('div', { className: 'dsh-lanm-kv-row' },
+                h('span', { className: 'dsh-lanm-kv-label' }, t('local.hardware')),
+                h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono', title: data.device.hardwareId || '' },
+                  data.device.hardwareId ? `${String(data.device.hardwareId).slice(0, 16)}…` : t('local.hardwareNone')))),
+            data.device.hardwareChanged ? h('p', { className: 'dsh-lanm-hardware-warn' }, t('local.hardwareChanged')) : null,
+            localListening,
             data.paths ? h('div', { className: 'dsh-lanm-storage-settings' },
               h('div', { className: 'dsh-lanm-subhead' }, t('local.storageRootsTitle')),
               h('div', { className: 'dsh-lanm-dir-row' },
@@ -2025,52 +2926,76 @@ window.__ModuleLoader__.load({
                 'aria-label': t('dirs.storageReceive'),
                 onChange: event => setTransfersRootDraft(event.target.value),
               }),
+              h('div', { className: 'dsh-lanm-dir-row' },
+                h('span', { className: 'dsh-lanm-dir-label' }, t('local.syncBackupRetention')),
+                h('span', { className: 'dsh-lanm-dir-note' }, t('local.syncBackupRetentionNote'))),
+              h('input', {
+                className: 'dsh-lanm-input dsh-lanm-input-highlight dsh-lanm-retention-input', type: 'number',
+                min: 1, max: 100, step: 1, value: syncBackupRetentionDraft, placeholder: '10',
+                disabled: !!busy, 'aria-label': t('local.syncBackupRetention'),
+                onChange: event => setSyncBackupRetentionDraft(event.target.value),
+              }),
+              h('div', { className: 'dsh-lanm-hint' }, t('local.syncBackupRetentionHint')),
               h('div', { className: 'dsh-lanm-btn-row' },
                 h('button', {
                   type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy,
                   onClick: saveStorageRoots,
                 }, busy === 'storageRoots' ? t('actions.working') : t('actions.saveStorageRoots'))),
-              h('div', { className: 'dsh-lanm-hint' }, t('local.storageRootsHint'))) : null,
-            active
-              ? h('div', null,
-                  h('div', { className: 'dsh-lanm-status-line is-success' },
-                    h('span', { className: 'dsh-lanm-dot' }),
-                    h('span', null, t('local.listeningAt', { address: `${listener.host}:${listener.port}` }))),
-                  h('div', { className: 'dsh-lanm-hint' }, listener.discoveryActive ? t('local.discoveryOn') : t('local.discoveryHint')),
-                  listener.discoveryError ? h('div', { className: 'dsh-lanm-hint' }, listener.discoveryError) : null,
-                  h('div', { className: 'dsh-lanm-code-box' },
-                    h('div', { className: 'dsh-lanm-field-label' }, t('local.pairingCode')),
-                    h('div', { className: 'dsh-lanm-code' }, listener.pairingCode || '—'),
-                    h('div', { className: 'dsh-lanm-hint' }, t('local.pairingCodeHint')),
-                    listener.pairingCodeExpiresAt ? h('div', { className: 'dsh-lanm-hint' }, t('local.codeExpires', { time: formatClock(listener.pairingCodeExpiresAt) })) : null,
-                    h('div', { className: 'dsh-lanm-btn-row' },
-                      h('button', { type: 'button', className: 'dsh-lanm-btn', onClick: copyCode, disabled: !listener.pairingCode }, t('actions.copyCode')),
-                      h('button', { type: 'button', className: 'dsh-lanm-btn', onClick: () => runAction('rotate', () => api.rotatePairingCode(), 'notice.codeRotated'), disabled: !!busy }, busy === 'rotate' ? t('actions.working') : t('actions.rotateCode')))),
-                  h('div', { className: 'dsh-lanm-btn-row' },
-                    h('button', { type: 'button', className: 'dsh-lanm-btn', onClick: () => runAction('stop', () => api.stopListening(), 'notice.stopped'), disabled: !!busy || receiverLocked, title: receiverLocked ? t('flow.lockReceiver') : undefined }, busy === 'stop' ? t('actions.working') : t('actions.stopListening'))))
-              : h('div', null,
-                  h('p', { className: 'dsh-lanm-hint' }, t('local.listenHint')),
-                  h('div', { className: 'dsh-lanm-row' },
-                    h('label', { className: 'dsh-lanm-field' },
-                      h('span', { className: 'dsh-lanm-field-label' }, t('local.interface')),
-                      interfaces.length > 0 ? h('select', {
-                        className: 'dsh-lanm-select', value: selectedInterface, disabled: !!busy,
-                        onChange: event => setSelectedInterface(event.target.value),
-                      },
-                        interfaces.map(item => h('option', { key: `${item.name}-${item.address}`, value: item.address },
-                          `${item.name} — ${item.address}`))) : h('div', { className: 'dsh-lanm-hint' }, t('local.noInterfaces'))),
-                    h('label', { className: 'dsh-lanm-field is-narrow' },
-                      h('span', { className: 'dsh-lanm-field-label' }, t('local.port')),
-                      h('input', {
-                        className: 'dsh-lanm-input', type: 'number', min: 1024, max: 65535, inputMode: 'numeric',
-                        value: listenPort, disabled: !!busy, onChange: event => setListenPort(event.target.value),
-                      })),
-                    h('button', {
-                      type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary dsh-lanm-btn-highlight',
-                      disabled: !!busy || interfaces.length === 0 || senderLocked,
-                      title: senderLocked ? t('flow.lockSender') : undefined,
-                      onClick: () => runAction('listen', () => api.startListening({ host: selectedInterface, port: Number(listenPort) }), 'notice.listening'),
-                    }, busy === 'listen' ? t('actions.working') : t('actions.startListening')))))
+              h('div', { className: 'dsh-lanm-hint' }, t('local.storageRootsHint')),
+              h('div', { className: 'dsh-lanm-subhead' }, t('local.browseDirsTitle')),
+              h('div', { className: 'dsh-lanm-hint' }, t('local.browseDirsHint')),
+              directoryRows.length > 0 ? h('div', { className: 'dsh-lanm-open-dir-list' }, directoryRows) : null) : null)
+
+          const pendingPairActionButtons = pairLayoutIntegrated
+            ? pendingPairings.flatMap(pair => [
+                h('button', {
+                  key: `approvePairInline:${pair.pairingId}`,
+                  type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy,
+                  title: pair.peer.device.name,
+                  'aria-label': `${t('actions.approvePair')} ${pair.peer.device.name}`,
+                  onClick: () => runAction(`approvePair:${pair.pairingId}`, () => api.approvePairing(pair.pairingId), 'notice.pairingApproved'),
+                }, busy === `approvePair:${pair.pairingId}` ? t('actions.working') : t('actions.approvePair')),
+                h('button', {
+                  key: `rejectPairInline:${pair.pairingId}`,
+                  type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-danger', disabled: !!busy,
+                  title: pair.peer.device.name,
+                  'aria-label': `${t('actions.rejectPair')} ${pair.peer.device.name}`,
+                  onClick: () => runAction(`rejectPair:${pair.pairingId}`, () => api.rejectPairing(pair.pairingId), 'notice.pairingRejected'),
+                }, busy === `rejectPair:${pair.pairingId}` ? t('actions.working') : t('actions.rejectPair')),
+              ])
+            : []
+
+          const integratedPairInfo = pairLayoutIntegrated && (pendingPairings.length > 0 || trustedPairings.length > 0)
+            ? h('div', { className: 'dsh-lanm-card', style: { marginTop: 10 } },
+                pendingPairings.length > 0
+                  ? [
+                      h('div', { key: 'pending-inline-title', className: 'dsh-lanm-subhead' }, t('pendingPairs.title')),
+                      ...pendingPairings.map(pair => h('div', { key: pair.pairingId, className: 'dsh-lanm-pair-item' },
+                        h('div', { className: 'dsh-lanm-pair-head' },
+                          h('span', { className: 'dsh-lanm-pair-name' }, pair.peer.device.name),
+                          h(Badge, { tone: 'warn' }, t('pairStatus.awaiting_target_approval'))),
+                        h('div', { className: 'dsh-lanm-request-meta' },
+                          h('span', null, `${t('pendingPairs.address')}: ${pair.peer.address}`),
+                          h('span', { className: 'dsh-lanm-mono' }, pair.peer.device.fingerprint || ''),
+                          pair.expiresAt ? h('span', null, t('incoming.expiresAt', { time: formatDateTime(pair.expiresAt) })) : null))),
+                    ]
+                  : null,
+                trustedPairings.length > 0
+                  ? [
+                      h('div', { key: 'trusted-inline-title', className: 'dsh-lanm-subhead' }, t('pendingPairs.trustedTitle')),
+                      ...trustedPairings.map(pair => h('div', { key: pair.pairingId, className: 'dsh-lanm-pair-item' },
+                        h('div', { className: 'dsh-lanm-pair-head' },
+                          h('span', { className: 'dsh-lanm-pair-name' }, pair.peer.device.name),
+                          h(Badge, { tone: activeTrustedIds.has(pair.pairingId) ? 'success' : 'neutral' },
+                            activeTrustedIds.has(pair.pairingId)
+                              ? `${t('pairs.current')} · ${t(`pairStatus.${pair.status}`)}`
+                              : t(`pairStatus.${pair.status}`))),
+                        h('div', { className: 'dsh-lanm-request-meta' },
+                          h('span', null, pair.peer.address || ''),
+                          pair.approvedAt ? h('span', null, formatDateTime(pair.approvedAt)) : null))),
+                    ]
+                  : null)
+            : null
 
           const discoveryCard = h('div', { className: 'dsh-lanm-card' },
             h('div', { className: 'dsh-lanm-card-head' },
@@ -2120,11 +3045,14 @@ window.__ModuleLoader__.load({
                 onChange: event => setCode(event.target.value.toUpperCase()),
               })),
             h('div', { className: 'dsh-lanm-btn-row' },
+              pairLayoutIntegrated ? listenActionButton : null,
               h('button', {
                 type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy || receiverLocked,
                 title: receiverLocked ? t('flow.lockReceiver') : undefined,
                 onClick: () => runAction('pair', () => api.pairWithTarget({ address: address.trim(), port: Number(port), code: code.trim() }), 'notice.pairSent', () => setCode('')),
-              }, busy === 'pair' ? t('actions.working') : t('actions.pair'))),
+              }, busy === 'pair' ? t('actions.working') : t('actions.pair')),
+              pairLayoutIntegrated ? pendingPairActionButtons : null),
+            integratedPairInfo,
             h('p', { className: 'dsh-lanm-hint' }, t('discover.pairingHint')),
             h('div', { className: 'dsh-lanm-divider' }),
             h('div', { className: 'dsh-lanm-subhead' }, t('pairs.title')),
@@ -2146,6 +3074,10 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'dsh-lanm-kv-label' }, t('local.fingerprint')),
                       h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, pair.peer.device.fingerprint || '—')),
                     h('div', { className: 'dsh-lanm-kv-row' },
+                      h('span', { className: 'dsh-lanm-kv-label' }, t('pendingPairs.hardware')),
+                      h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono', title: pair.peer.device.hardwareId || '' },
+                        pair.peer.device.hardwareId ? `${String(pair.peer.device.hardwareId).slice(0, 16)}…` : '—')),
+                    h('div', { className: 'dsh-lanm-kv-row' },
                       h('span', { className: 'dsh-lanm-kv-label' }, t('discover.address')),
                       h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, `${pair.endpoint.address}:${pair.endpoint.port}`))),
                   pair.lastPollError ? h('div', { className: 'dsh-lanm-hint' }, pair.lastPollError) : null,
@@ -2157,7 +3089,12 @@ window.__ModuleLoader__.load({
                       type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-highlight', disabled: !!busy || receiverLocked,
                       title: receiverLocked ? t('flow.lockReceiver') : undefined,
                       onClick: () => runAction(`send:${pair.pairingId}`, () => api.sendRequest(pair.pairingId), 'notice.requestSent'),
-                    }, busy === `send:${pair.pairingId}` ? t('pairs.sendPending') : t('actions.sendPlan'))) : null)
+                    }, busy === `send:${pair.pairingId}` ? t('pairs.sendPending') : t('actions.sendPlan')),
+                    h('button', {
+                      type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-highlight', disabled: !!busy || receiverLocked || syncActive,
+                      title: syncActive ? t('sync.lockActive') : (receiverLocked ? t('flow.lockReceiver') : undefined),
+                      onClick: () => runAction(`sendSync:${pair.pairingId}`, () => api.sendRequest(pair.pairingId, { continuous: true }), 'notice.syncPlanSent'),
+                    }, busy === `sendSync:${pair.pairingId}` ? t('pairs.sendPending') : t('sync.proposeButton'))) : null)
                 })))
 
           const pendingPairCards = pendingPairings.map(pair => h('div', { key: pair.pairingId, className: 'dsh-lanm-card dsh-lanm-request' },
@@ -2171,9 +3108,13 @@ window.__ModuleLoader__.load({
                   pair.expiresAt ? h('span', null, t('incoming.expiresAt', { time: formatDateTime(pair.expiresAt) })) : null)),
               h(Badge, { tone: 'warn' }, t('pairStatus.awaiting_target_approval'))),
             h('div', { className: 'dsh-lanm-kv', style: { marginTop: 8 } },
-              h('div', { className: 'dsh-lanm-kv-row' },
-                h('span', { className: 'dsh-lanm-kv-label' }, t('local.fingerprint')),
-                h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, pair.peer.device.fingerprint || '—'))),
+                h('div', { className: 'dsh-lanm-kv-row' },
+                  h('span', { className: 'dsh-lanm-kv-label' }, t('local.fingerprint')),
+                  h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, pair.peer.device.fingerprint || '—')),
+                h('div', { className: 'dsh-lanm-kv-row' },
+                  h('span', { className: 'dsh-lanm-kv-label' }, t('pendingPairs.hardware')),
+                  h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono', title: pair.peer.device.hardwareId || '' },
+                    pair.peer.device.hardwareId ? `${String(pair.peer.device.hardwareId).slice(0, 16)}…` : '—'))),
             h('div', { className: 'dsh-lanm-btn-row' },
               h('button', {
                 type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy,
@@ -2201,7 +3142,7 @@ window.__ModuleLoader__.load({
                     pair.approvedAt ? h('span', null, formatDateTime(pair.approvedAt)) : null))
                 }))
             : null
-          const pairRequestsSection = (pendingPairings.length > 0 || trustedPairings.length > 0)
+          const pairRequestsSection = !pairLayoutIntegrated && (pendingPairings.length > 0 || trustedPairings.length > 0)
             ? h('section', { className: 'dsh-lanm-section' },
                 h('div', { className: 'dsh-lanm-section-head' },
                   h('div', null,
@@ -2239,20 +3180,30 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'dsh-lanm-workspaces' },
                       inventory.workspaces.map(workspace => h(WorkspaceInventory, { key: workspace.workspaceId, workspace })))))
 
+          const focusedIncoming = incomingRequests.find(request => request.status === 'awaiting_user') || incomingRequests[0] || null
+          const incomingKind = focusedIncoming ? incomingRequestKind(focusedIncoming) : 'migration'
+          const incomingHeading = incomingKind === 'sync'
+            ? t('incoming.syncTitle')
+            : incomingKind === 'return' ? t('incoming.returnTitle') : t('incoming.title')
+          const incomingDescription = incomingKind === 'sync'
+            ? t('incoming.syncSubtitle')
+            : incomingKind === 'return' ? t('incoming.returnSubtitle') : t('incoming.subtitle')
+
           const incomingSection = h('section', { className: 'dsh-lanm-section' },
             h('div', { className: 'dsh-lanm-section-head' },
               h('div', null,
                 h('div', { className: 'dsh-lanm-section-title-row' },
-                  h('h2', null, t('incoming.title')),
+                  h('h2', null, incomingHeading),
                   incomingRequests.filter(request => request.status === 'awaiting_user').length > 0
                     ? h(Badge, { tone: 'warn' }, String(incomingRequests.filter(request => request.status === 'awaiting_user').length))
                     : null),
-                h('p', { className: 'dsh-lanm-section-desc' }, t('incoming.subtitle')))),
+                h('p', { className: 'dsh-lanm-section-desc' }, incomingDescription))),
             incomingRequests.length === 0
               ? h('div', { className: 'dsh-lanm-empty' }, t('incoming.empty'))
               : incomingRequests.map(request => {
                   const plan = request.plan
                   const awaiting = request.status === 'awaiting_user'
+                  const duplicateTitles = duplicateWorkspaceTitles(plan)
                   const requestSelection = selections[request.requestId] || defaultSelectionFor(request)
                   const decision = request.decision || {}
                   const selectedWorkspaces = awaiting ? null : Object.entries(decision.selection || {}).filter(([, value]) => value.included)
@@ -2278,7 +3229,15 @@ window.__ModuleLoader__.load({
                         size: formatBytes(plan.totals.proposedBytes),
                         files: formatNumber(plan.totals.proposedFiles),
                       }))),
-                    awaiting ? h('div', { className: 'dsh-lanm-hint' }, t('incoming.phase1Note')) : null,
+                    awaiting && !plan.syncProposal ? h('div', { className: 'dsh-lanm-hint' }, t('incoming.phase1Note')) : null,
+                    awaiting && plan.syncProposal
+                      ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-info', role: 'note' },
+                          h('div', { className: 'dsh-lanm-alert-body' }, t('sync.proposalHint')))
+                      : null,
+                    awaiting && duplicateTitles.length > 0
+                      ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn', role: 'status' },
+                          h('div', null, t('incoming.duplicateTitles', { titles: duplicateTitles.join(', ') })))
+                      : null,
                     awaiting ? h('div', { className: 'dsh-lanm-request-stats' },
                       h('span', null, t('incoming.selectionPreview', {
                         workspaces: formatNumber(selectionSummary.workspaces),
@@ -2288,6 +3247,9 @@ window.__ModuleLoader__.load({
                       }))) : null,
                     awaiting && selectionSummary.workspaces === 0
                       ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn', role: 'status' }, h('div', null, t('incoming.noWorkspaceSelected')))
+                      : null,
+                    awaiting && plan.syncProposal && selectionSummary.workspaces > 0 && selectionSummary.missingSessions > 0
+                      ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn', role: 'status' }, h('div', null, t('sync.missingSessions')))
                       : null,
                     awaiting && selectionSummary.workspaces > 0 && !pathsReady
                       ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn', role: 'status' }, h('div', null, t('incoming.targetPathRequired')))
@@ -2303,6 +3265,10 @@ window.__ModuleLoader__.load({
                       selected: awaiting ? requestSelection[workspace.workspaceId] : (decision.selection ? decision.selection[workspace.workspaceId] : { included: false, optional: [], sessions: false }),
                       targetChecks: request.targetChecks,
                       showTargetPath: awaiting,
+                      lockSessions: Boolean(plan.syncProposal),
+                      sourceDeviceName: plan.senderDevice?.name || '',
+                      localDeviceName: data.device.name || '',
+                      duplicateTitle: duplicateTitles.includes(workspace.title),
                       targetPath: awaiting ? (targetPaths[request.requestId]?.[workspace.workspaceId] ?? (workspace.directories[0] ? workspace.directories[0].path : '')) : '',
                       onChangeTargetPath: value => updateTargetPath(request.requestId, workspace.workspaceId, value),
                       onToggleWorkspace: checked => toggleWorkspace(request.requestId, workspace.workspaceId, checked),
@@ -2312,9 +3278,9 @@ window.__ModuleLoader__.load({
                     awaiting ? h('div', { className: 'dsh-lanm-hint' }, t('incoming.targetPathHint')) : null,
                     awaiting ? h('div', { className: 'dsh-lanm-btn-row' },
                       h('button', {
-                        type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy || !active || selectionSummary.workspaces === 0 || !pathsReady,
+                        type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy || !active || selectionSummary.workspaces === 0 || !pathsReady || (Boolean(plan.syncProposal) && selectionSummary.missingSessions > 0),
                         onClick: () => runAction(`approveRequest:${request.requestId}`, () => api.approveRequest(request.requestId, requestSelection, pathMappings), 'notice.requestApproved'),
-                      }, busy === `approveRequest:${request.requestId}` ? t('actions.working') : t('actions.approvePlan')),
+                      }, busy === `approveRequest:${request.requestId}` ? t('actions.working') : (plan.syncProposal ? t('sync.approveButton') : t('actions.approvePlan'))),
                       h('button', {
                         type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-danger', disabled: !!busy || !active,
                         onClick: () => runAction(`rejectRequest:${request.requestId}`, () => api.rejectRequest(request.requestId), 'notice.requestRejected'),
@@ -2373,7 +3339,7 @@ window.__ModuleLoader__.load({
                     directoryWorkspaces.length > 0
                       ? h('div', { className: 'dsh-lanm-dir-summary' },
                           directoryWorkspaces.map(workspace => {
-                            const sourceDirs = workspace.directories.map(directory => directory.path).join(' · ')
+                            const sourceDirs = `${data.device.name || ''}${data.device.name ? ' · ' : ''}${workspace.directories.map(directory => directory.path).join(' · ')}`
                             const targetPath = decision.pathMappings?.[workspace.workspaceId] || ''
                             return h('div', { key: workspace.workspaceId, className: 'dsh-lanm-dir-item' },
                               h('div', { className: 'dsh-lanm-dir-workspace' }, workspace.title),
@@ -2385,7 +3351,7 @@ window.__ModuleLoader__.load({
                                 h('span', { className: 'dsh-lanm-dir-label' }, t('dirs.snapshotReceive')),
                                 h('span', { className: 'dsh-lanm-dir-note' }, t('dirs.receiverSide')),
                                 targetPath
-                                  ? h('span', { className: 'dsh-lanm-dir-value dsh-lanm-mono' }, targetPath)
+                                  ? h('span', { className: 'dsh-lanm-dir-value dsh-lanm-mono' }, `${request.target?.device?.name ? `${request.target.device.name} · ` : ''}${targetPath}`)
                                   : h('span', { className: 'dsh-lanm-dir-pending' }, t('dirs.notChosen'))))
                           }))
                       : null,
@@ -2398,14 +3364,26 @@ window.__ModuleLoader__.load({
                             files: formatNumber(decision.selected.files),
                             sessions: formatNumber(decision.selected.sessions || 0),
                           })),
-                          h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, request.transferId ? t('outgoing.startedNote') : t('outgoing.awaitingStart')),
-                          h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('outgoing.noTransfer')),
-                          !request.transferId ? h('div', { className: 'dsh-lanm-btn-row' },
-                            h('button', {
-                              type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy || !(request.decision?.pathMappings) || receiverLocked,
-                              title: receiverLocked ? t('flow.lockReceiver') : undefined,
-                              onClick: () => runAction(`start:${request.requestId}`, () => api.startMigration(request.requestId), 'notice.migrationStarted'),
-                            }, busy === `start:${request.requestId}` ? t('outgoing.starting') : t('outgoing.startMigration'))) : null)
+                          request.plan.syncProposal
+                            ? null
+                            : h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, request.transferId ? t('outgoing.startedNote') : t('outgoing.awaitingStart')),
+                          request.plan.syncProposal
+                            ? null
+                            : h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('outgoing.noTransfer')),
+                          request.plan.syncProposal
+                            ? h('div', { className: 'dsh-lanm-btn-row' },
+                                h('button', {
+                                  type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy || !(request.decision?.pathMappings) || receiverLocked || syncActive,
+                                  title: syncActive ? t('sync.lockActive') : (receiverLocked ? t('flow.lockReceiver') : undefined),
+                                  onClick: () => runAction(`startSync:${request.requestId}`, () => api.startContinuousSync(request.requestId), 'notice.syncStarted'),
+                                }, busy === `startSync:${request.requestId}` ? t('outgoing.startingSync') : t('outgoing.startContinuousSync')),
+                                h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('outgoing.syncNote')))
+                            : (!request.transferId ? h('div', { className: 'dsh-lanm-btn-row' },
+                                h('button', {
+                                  type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary', disabled: !!busy || !(request.decision?.pathMappings) || receiverLocked,
+                                  title: receiverLocked ? t('flow.lockReceiver') : undefined,
+                                  onClick: () => runAction(`start:${request.requestId}`, () => api.startMigration(request.requestId), 'notice.migrationStarted'),
+                                }, busy === `start:${request.requestId}` ? t('outgoing.starting') : t('outgoing.startMigration'))) : null))
                       : request.status === 'rejected'
                         ? h('div', { className: 'dsh-lanm-decision' }, h('p', null, t('outgoing.decisionRejected')))
                         : request.status === 'expired'
@@ -2425,11 +3403,11 @@ window.__ModuleLoader__.load({
                             h('span', { className: 'dsh-lanm-discovery-name' }, workspace.title),
                             reviewed ? h(Badge, { tone: reviewed.included ? 'success' : 'neutral' }, reviewed.included ? t('outgoing.included') : t('incoming.willBeExcluded')) : null),
                           h('div', { className: 'dsh-lanm-choice-stats' },
-                            h('span', { className: 'dsh-lanm-dir-value dsh-lanm-mono' }, workspace.directories.map(directory => directory.path).join(' · ')),
+                            h('span', { className: 'dsh-lanm-dir-value dsh-lanm-mono' }, `${data.device.name || ''}${data.device.name ? ' · ' : ''}${workspace.directories.map(directory => directory.path).join(' · ')}`),
                             h('span', null, formatBytes(workspace.totalBytes)),
                             h('span', null, t('inventory.files', { count: formatNumber(workspace.totalFiles) })),
                             reviewed && decision.pathMappings?.[workspace.workspaceId]
-                              ? h('span', null, `${t('incoming.targetPath')}: `, h('span', { className: 'dsh-lanm-dir-value dsh-lanm-mono' }, decision.pathMappings[workspace.workspaceId]))
+                              ? h('span', null, `${t('incoming.targetPath')}: `, h('span', { className: 'dsh-lanm-dir-value dsh-lanm-mono' }, `${request.target?.device?.name ? `${request.target.device.name} · ` : ''}${decision.pathMappings[workspace.workspaceId]}`))
                               : null),
                           optionalNames.length > 0
                             ? h('div', { className: 'dsh-lanm-hint' }, t('outgoing.selectedOptionals', { names: optionalNames.join(', ') }))
@@ -2592,38 +3570,354 @@ window.__ModuleLoader__.load({
                 }))
             : null
 
-          return h('div', { className: 'dsh-lanm-root' }, style,
+          const syncSection = !syncActive ? null : (() => {
+            const rel = syncOutgoing || syncIncoming
+            const isSource = Boolean(syncOutgoing)
+            const cut = rel.cutover || null
+            const receipt = rel.cutoverReceipt || null
+            const cutoverActionError = actionError && String(actionError.action || '').startsWith('cutover')
+              ? actionError
+              : null
+            const syncWorkspaces = Array.isArray(rel.workspaces) && rel.workspaces.length > 0
+              ? rel.workspaces
+              : [{
+                  workspaceId: rel.sourceWorkspaceId || 'workspace',
+                  sourceTitle: rel.sourceTitle || '',
+                  sourceRoot: rel.sourceRoot || '',
+                  targetTitle: rel.targetTitle || '',
+                  targetRoot: rel.targetRoot || '',
+                }]
+            const multiWorkspace = syncWorkspaces.length > 1
+            const cutoverSupported = rel.cutoverSupported !== false
+            const cutLive = ['pending', 'approved', 'draining', 'finalizing', 'committing']
+            const cutActive = Boolean(cut && cutLive.includes(cut.state))
+            const flipPending = rel.flipPending === true || rel.flipFinalizePending === true
+            const isFencedTarget = !isSource && rel.fenced === true
+            const statusLabel = flipPending ? t('sync.status.flipping') : t(`sync.status.${rel.status}`)
+            const progress = rel.progress
+            const progressTotal = Number(progress?.bytesTotal) || 0
+            const progressText = progress && progressTotal > 0
+              ? t('sync.progress', { phase: String(progress.phase || ''), bytesDone: formatBytes(Number(progress.bytesDone) || 0), bytesTotal: formatBytes(progressTotal) })
+              : null
+            const sourceDeviceName = isSource
+              ? (data.device.name || '')
+              : (typeof rel.sourceDevice === 'string' && rel.sourceDevice ? rel.sourceDevice : (rel.sourceDevice?.name || ''))
+            const targetDeviceName = isSource ? (rel.target?.name || rel.targetDevice || '') : (data.device.name || '')
+            const peerDeviceName = isSource ? (rel.target?.name || rel.targetDevice || '') : sourceDeviceName
+            const peerOnline = rel.peerOnline === true
+            const peerOffline = rel.peerOnline === false
+            const peerUnknown = rel.peerOnline === null || rel.peerOnline === undefined
+            const peerStatusKey = peerOffline ? 'sync.peerOffline' : (peerOnline ? 'sync.peerOnline' : 'sync.peerUnknown')
+            const peerTone = peerOffline ? 'error' : (peerOnline ? 'success' : 'neutral')
+            const peerLastSeen = rel.peerLastContactAt
+              ? t('sync.peerLastSeen', { time: formatDateTime(rel.peerLastContactAt) })
+              : t('sync.peerNeverSeen')
+            const peerPaused = isSource ? rel.peerPaused === true : rel.sourcePaused === true
+            const generation = Number(rel.ownershipGeneration) || 1
+            const directionLabel = t(`sync.direction.${rel.keyDirection === 'reverse' ? 'reverse' : 'forward'}`)
+            const roleLabel = isSource
+              ? (receipt ? t('sync.roleSourceAfterFlip') : t('sync.roleSource'))
+              : (receipt ? t('sync.roleTargetFenced') : t('sync.roleTarget'))
+            const warningTitle = isFencedTarget
+              ? t('sync.fencedTitle')
+              : isSource ? t('sync.sourceKeepTargetTitle') : t('sync.targetKeepStandbyTitle')
+            const warningBody = isFencedTarget
+              ? t('sync.fencedBody')
+              : isSource ? t('sync.sourceKeepTargetBody') : t('sync.targetKeepStandbyBody')
+            const syncQuiesceNotice = quiesce && quiesce.active
+              ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn dsh-lanm-quiesce-notice', role: 'status' },
+                  h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
+                  h('div', { className: 'dsh-lanm-alert-body' },
+                    h('strong', null, t('jobs.quiesceTitle')),
+                    h('span', null, t('jobs.quiesceNote'))))
+              : null
+            let cutoverText = null
+            if (cut) {
+              if (isSource) {
+                if (cut.state === 'pending') cutoverText = t('sync.cutover.pendingSource')
+                else if (cut.state === 'approved') cutoverText = t('sync.cutover.approvedSource')
+                else if (cut.state === 'draining') cutoverText = t('sync.cutover.drainingSource')
+                else if (cut.state === 'finalizing') cutoverText = t('sync.cutover.finalizingSource')
+                else if (cut.state === 'committing') cutoverText = t('sync.cutover.committingSource')
+                else if (cut.state === 'rejected') cutoverText = t('sync.cutover.rejectedSource')
+                else if (cut.state === 'failed') cutoverText = t('sync.cutover.failedSource', { message: cut.lastError ? errorText(cut.lastError) : '' })
+              } else {
+                if (cut.state === 'pending') cutoverText = t('sync.cutover.pendingTarget')
+                else if (cut.state === 'approved') cutoverText = t('sync.cutover.approvedTarget')
+                else if (cut.state === 'rejected') cutoverText = t('sync.cutover.rejectedTarget')
+              }
+            }
+            const receiptText = !cut && receipt
+              ? t(isSource ? 'sync.cutover.receiptSource' : 'sync.cutover.receiptTarget')
+              : null
+            if (!cutoverSupported) cutoverText = t('sync.cutover.multiUnsupported')
+            else if (!cut && multiWorkspace) cutoverText = t('sync.cutover.multiTogether')
+            const cutoverButtons = []
+            if (!cutoverSupported) {
+              // Multiple workspaces are not yet supported by the ownership
+              // flip protocol; keep the section explanatory and read-only.
+            } else if (isSource) {
+              if (cut && ['pending', 'approved'].includes(cut.state)) {
+                cutoverButtons.push(h('button', {
+                  type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-highlight', disabled: !!busy || flipPending,
+                  onClick: () => runAction(`cutoverCancel:${rel.syncId}`, () => api.cancelCutover(rel.syncId), 'notice.cutoverCancelled'),
+                }, busy === `cutoverCancel:${rel.syncId}` ? t('actions.working') : t('sync.cutover.cancel')))
+              } else if (cut && ['failed', 'rejected'].includes(cut.state)) {
+                cutoverButtons.push(h('button', {
+                  type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-highlight', disabled: !!busy || flipPending,
+                  onClick: () => runAction(`cutoverClear:${rel.syncId}`, () => api.cancelCutover(rel.syncId), 'notice.cutoverCancelled'),
+                }, busy === `cutoverClear:${rel.syncId}` ? t('actions.working') : t('sync.cutover.clear')))
+              } else if (!cut) {
+                cutoverButtons.push(h('button', {
+                  type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary dsh-lanm-btn-highlight',
+                  disabled: !!busy || rel.paused === true || !!rel.lastError || flipPending || !!rel.pendingBatch || (Number(rel.batchSeq) || 0) < 1,
+                  title: rel.pendingBatch ? t('sync.cutover.pendingBatchHint') : undefined,
+                  onClick: () => runAction(`cutoverRequest:${rel.syncId}`, () => api.requestCutover(rel.syncId), 'notice.cutoverRequested'),
+                }, busy === `cutoverRequest:${rel.syncId}` ? t('sync.cutover.requesting') : t(receipt ? 'sync.cutover.requestRollback' : 'sync.cutover.request')))
+              }
+            } else if (cut && cut.state === 'pending') {
+              cutoverButtons.push(h('button', {
+                type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-primary dsh-lanm-btn-highlight', disabled: !!busy,
+                onClick: () => runAction(`cutoverApprove:${rel.syncId}`, () => api.setCutoverDecision(rel.syncId, true), 'notice.cutoverApproved'),
+              }, busy === `cutoverApprove:${rel.syncId}` ? t('actions.working') : t('sync.cutover.approve')))
+              cutoverButtons.push(h('button', {
+                type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-danger', disabled: !!busy,
+                onClick: () => runAction(`cutoverReject:${rel.syncId}`, () => api.setCutoverDecision(rel.syncId, false), 'notice.cutoverRejected'),
+              }, busy === `cutoverReject:${rel.syncId}` ? t('actions.working') : t('sync.cutover.reject')))
+            } else if (cut && cut.state === 'approved') {
+              cutoverButtons.push(h('button', {
+                type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-danger', disabled: !!busy,
+                onClick: () => runAction(`cutoverWithdraw:${rel.syncId}`, () => api.setCutoverDecision(rel.syncId, false), 'notice.cutoverWithdrawn'),
+              }, busy === `cutoverWithdraw:${rel.syncId}` ? t('actions.working') : t('sync.cutover.withdraw')))
+            }
+            const pauseDisabled = !!busy || cutActive || flipPending
+            const removeDisabled = !!busy || cutActive || flipPending
+            return h('section', { className: 'dsh-lanm-section' },
+              h('div', { className: 'dsh-lanm-section-head' },
+                h('div', null,
+                  h('div', { className: 'dsh-lanm-section-title-row' },
+                    h('h2', null, t('sync.title'))),
+                  h('p', { className: 'dsh-lanm-section-desc' }, t('sync.subtitle')))),
+              h('div', { className: 'dsh-lanm-card dsh-lanm-request' },
+                h('div', { className: 'dsh-lanm-request-head' },
+                  h('div', { className: 'dsh-lanm-request-source' },
+                    h('div', { className: 'dsh-lanm-workspace-title' },
+                      h('span', { className: 'dsh-lanm-discovery-name' }, multiWorkspace
+                        ? t('sync.multiWorkspaceTitle', { count: formatNumber(syncWorkspaces.length) })
+                        : (rel.sourceTitle || rel.sourceWorkspaceId || '—')),
+                      h(Badge, { tone: isSource ? 'brand' : 'success' }, roleLabel)),
+                    h('div', { className: 'dsh-lanm-request-meta' },
+                      h('span', { className: 'dsh-lanm-mono', title: rel.syncId }, shortHash(rel.syncId)),
+                      h('span', null, multiWorkspace
+                        ? t('sync.multiWorkspaceMeta', { count: formatNumber(syncWorkspaces.length) })
+                        : `${rel.sourceTitle || ''} → ${rel.targetTitle || ''}`))),
+                  h('div', { className: 'dsh-lanm-sync-badges' },
+                    h(Badge, { tone: peerTone }, t(peerStatusKey)),
+                    h(Badge, { tone: syncTone(flipPending ? 'syncing' : rel.status) }, statusLabel))),
+                h('div', { className: `dsh-lanm-sync-warning-row${syncQuiesceNotice ? ' is-paired' : ''}` },
+                  h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn dsh-lanm-sync-warning', role: 'note' },
+                    h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
+                    h('div', { className: 'dsh-lanm-alert-body' },
+                      h('strong', null, warningTitle),
+                      h('span', null, warningBody))),
+                  syncQuiesceNotice),
+                h('div', { className: 'dsh-lanm-sync-summary', role: 'status' },
+                  h('span', { className: 'dsh-lanm-sync-summary-item is-counts' }, t('sync.counts', {
+                    batches: formatNumber(rel.batchSeq), files: formatNumber(rel.fileCount), sessions: formatNumber(rel.sessionCount),
+                  })),
+                  h('span', { className: `dsh-lanm-sync-summary-item ${rel.lastSuccessAt ? 'is-success' : 'is-never'}` },
+                    rel.lastSuccessAt ? t('sync.lastSuccess', { time: formatDateTime(rel.lastSuccessAt) }) : t('sync.neverSynced')),
+                  progressText ? h('span', { className: 'dsh-lanm-sync-summary-item is-progress' }, progressText) : null),
+                isFencedTarget && !rel.fenceActive && rel.fenceError
+                  ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' },
+                      h('div', { className: 'dsh-lanm-alert-body' }, t('sync.fencedError', { message: rel.fenceError })))
+                  : null,
+                isFencedTarget && rel.flipFinalizePending
+                  ? h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('sync.fencedWaiting'))
+                  : null,
+                peerOffline
+                  ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn', role: 'status' },
+                      h('div', { className: 'dsh-lanm-alert-body' },
+                        h('strong', null, t('sync.peerOfflineTitle', { device: peerDeviceName || '—' })),
+                        h('span', null, t(isSource ? 'sync.peerOfflineSourceBody' : 'sync.peerOfflineTargetBody'))))
+                  : null,
+                multiWorkspace
+                  ? h('div', { className: 'dsh-lanm-sync-workspaces' },
+                      h('div', { className: 'dsh-lanm-subhead' }, t('sync.workspacesTitle')),
+                      syncWorkspaces.map(workspace => h('div', { key: workspace.workspaceId, className: 'dsh-lanm-dir' },
+                        h('div', { className: 'dsh-lanm-workspace-title' },
+                          h('span', { className: 'dsh-lanm-discovery-name' }, workspace.sourceTitle || workspace.workspaceId)),
+                        h('div', { className: 'dsh-lanm-kv' },
+                          h('span', { className: 'dsh-lanm-kv-label' }, t('sync.sourcePathLabel')),
+                          h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, `${sourceDeviceName || '—'} · ${workspace.sourceRoot || '—'}`)),
+                        h('div', { className: 'dsh-lanm-kv' },
+                          h('span', { className: 'dsh-lanm-kv-label' }, t('sync.targetPathLabel')),
+                          h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, `${targetDeviceName || '—'} · ${workspace.targetRoot || '—'}`)))))
+                  : h('div', null,
+                      h('div', { className: 'dsh-lanm-kv' },
+                        h('span', { className: 'dsh-lanm-kv-label' }, t('sync.sourcePathLabel')),
+                        h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, `${sourceDeviceName || '—'} · ${rel.sourceRoot || '—'}`)),
+                      h('div', { className: 'dsh-lanm-kv' },
+                        h('span', { className: 'dsh-lanm-kv-label' }, t('sync.targetPathLabel')),
+                        h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, `${targetDeviceName || '—'} · ${rel.targetRoot || '—'}`))),
+                h('div', { className: 'dsh-lanm-kv' },
+                  h('span', { className: 'dsh-lanm-kv-label' }, isSource ? t('sync.roleTarget') : t('sync.sourceDevice')),
+                  h('span', { className: 'dsh-lanm-kv-value' }, isSource
+                    ? `${rel.targetTitle || ''}${rel.target?.address ? ` · ${rel.target.address}:${rel.target.port}` : ''}`
+                    : (sourceDeviceName || '—'))),
+                h('div', { className: 'dsh-lanm-kv' },
+                  h('span', { className: 'dsh-lanm-kv-label' }, t('sync.ownership')),
+                  h('span', { className: 'dsh-lanm-kv-value' }, t('sync.ownershipValue', { generation: formatNumber(generation), direction: directionLabel }))),
+                h('div', { className: 'dsh-lanm-kv' },
+                  h('span', { className: 'dsh-lanm-kv-label' }, t(isSource ? 'sync.peerStatusTarget' : 'sync.peerStatusSource')),
+                  h('span', { className: 'dsh-lanm-kv-value' }, `${t(peerStatusKey)} · ${peerLastSeen}`)),
+                peerPaused && peerOnline
+                  ? h('div', { className: 'dsh-lanm-peer-paused', role: 'status' },
+                      h(Icon, { name: 'lock', size: 14 }),
+                      h('span', null, t('sync.peerPaused')))
+                  : null,
+                peerUnknown
+                  ? h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('sync.peerUnknownBody'))
+                  : null,
+                rel.listener?.host
+                  ? h('div', { className: 'dsh-lanm-kv' },
+                      h('span', { className: 'dsh-lanm-kv-label' }, t('sync.listener')),
+                      h('span', { className: 'dsh-lanm-kv-value dsh-lanm-mono' }, `${rel.listener.host}:${rel.listener.port}`))
+                  : null,
+                h('div', { className: 'dsh-lanm-decision dsh-lanm-sync-concepts' },
+                  h('div', { className: 'dsh-lanm-decision-title' },
+                    h(Icon, { name: 'refresh', size: 14 }),
+                    h('span', null, t('sync.concepts.title'))),
+                  h('p', { className: 'dsh-lanm-small' }, t('sync.concepts.ownership')),
+                  h('p', { className: 'dsh-lanm-small' }, t('sync.concepts.cutover')),
+                  h('p', { className: 'dsh-lanm-small' }, t('sync.concepts.direction'))),
+                rel.lastSuccessAt && rel.lagMs !== null && rel.lagMs !== undefined
+                  ? h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('sync.lag', { age: formatDuration(rel.lagMs) }))
+                  : null,
+                rel.lastBatchDurationMs !== null && rel.lastBatchDurationMs !== undefined
+                  ? h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('sync.lastBatchDuration', { duration: formatDuration(rel.lastBatchDurationMs) }))
+                  : null,
+                rel.pendingBatch ? h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t('sync.pending', { seq: rel.pendingBatch.batchSeq })) : null,
+                rel.lastError ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' },
+                  h('div', { className: 'dsh-lanm-alert-body' }, t('sync.lastError', {
+                    code: rel.lastError.code || '',
+                    time: rel.lastError.at ? formatDateTime(rel.lastError.at) : '',
+                    message: errorText(rel.lastError),
+                  }))) : null,
+                h('div', { className: 'dsh-lanm-decision' },
+                  h('div', { className: 'dsh-lanm-decision-title' },
+                    h(Icon, { name: 'refresh', size: 14 }),
+                    h('span', null, t('sync.cutover.title')),
+                    cut && cut.generation
+                      ? h(Badge, { tone: cut.state === 'failed' || cut.state === 'rejected' ? 'warn' : 'neutral' }, `#${formatNumber(cut.generation)}`)
+                      : null),
+                  cutoverText
+                    ? h('p', null, cutoverText)
+                    : receiptText
+                      ? h('p', null, receiptText)
+                      : h('p', { className: 'dsh-lanm-small dsh-lanm-muted' }, t(isSource ? 'sync.cutover.noRequest' : 'sync.cutover.targetIdle')),
+                  cutoverButtons.length > 0 ? h('div', { className: 'dsh-lanm-btn-row' }, cutoverButtons) : null,
+                  cutoverActionError ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' },
+                    h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
+                    h('div', { className: 'dsh-lanm-alert-body' },
+                      h('strong', null, t('errorTitle')),
+                      h('div', null, errorText(cutoverActionError)))) : null),
+                h('div', { className: 'dsh-lanm-remove-zone', role: 'note' },
+                  h('div', { className: 'dsh-lanm-remove-zone-title' },
+                    h(Icon, { name: 'lock', size: 14 }),
+                    h('span', null, t('sync.removeZone.title'))),
+                  h('div', { className: 'dsh-lanm-remove-zone-meta dsh-lanm-mono' },
+                    t('sync.removeZone.meta', {
+                      syncId: shortHash(rel.syncId),
+                      batch: formatNumber(rel.batchSeq),
+                      ownership: t('sync.ownershipValue', { generation: formatNumber(generation), direction: directionLabel }),
+                    })),
+                  h('div', { className: 'dsh-lanm-remove-pairs' },
+                    syncWorkspaces.map(workspace => h('div', { key: workspace.workspaceId, className: 'dsh-lanm-remove-pair' },
+                      h('div', { className: 'dsh-lanm-remove-node is-source' },
+                        h('span', { className: 'dsh-lanm-remove-node-role' }, t('sync.removeZone.source')),
+                        h('strong', null, workspace.sourceTitle || '—'),
+                        h('span', { className: 'dsh-lanm-mono' }, `${sourceDeviceName || '—'} · ${workspace.sourceRoot || '—'}`)),
+                      h('div', { className: 'dsh-lanm-remove-arrow', 'aria-hidden': 'true' }, '→'),
+                      h('div', { className: 'dsh-lanm-remove-node is-target' },
+                        h('span', { className: 'dsh-lanm-remove-node-role' }, t('sync.removeZone.target')),
+                        h('strong', null, workspace.targetTitle || '—'),
+                        h('span', { className: 'dsh-lanm-mono' }, `${targetDeviceName || '—'} · ${workspace.targetRoot || '—'}`)),
+                      h('div', { className: 'dsh-lanm-remove-pair-meta' },
+                        h('span', { className: 'dsh-lanm-mono' }, workspace.targetWorkspaceId
+                          ? `${shortHash(workspace.workspaceId)} → ${shortHash(workspace.targetWorkspaceId)}`
+                          : `${shortHash(workspace.workspaceId)} → ${t('sync.removeZone.unmapped')}`),
+                        h('span', null, t('sync.removeZone.sessions', { count: formatNumber(Number(workspace.sessionCount) || 0) })))))),
+                  h('ul', { className: 'dsh-lanm-remove-notes' },
+                    h('li', null, t('sync.removeZone.noteScope')),
+                    h('li', null, t('sync.removeZone.notePeer')),
+                    h('li', null, t('sync.removeZone.noteNoRetry')),
+                    h('li', null, t('sync.removeZone.noteRetry'))),
+                  removeConfirmSyncId === rel.syncId
+                    ? h('div', { className: 'dsh-lanm-remove-confirm', role: 'alert' },
+                        h('strong', null, t('sync.removeZone.confirmTitle')),
+                        h('span', null, t('sync.removeZone.confirmBody')),
+                        h('div', { className: 'dsh-lanm-btn-row' },
+                          h('button', {
+                            type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-danger', disabled: removeDisabled,
+                            onClick: () => runAction(`syncRemove:${rel.syncId}`, () => api.removeSync(rel.syncId), 'notice.syncRemoved', () => setRemoveConfirmSyncId('')),
+                          }, busy === `syncRemove:${rel.syncId}` ? t('actions.working') : t('sync.removeZone.confirm')),
+                          h('button', {
+                            type: 'button', className: 'dsh-lanm-btn', disabled: !!busy,
+                            onClick: () => setRemoveConfirmSyncId(''),
+                          }, t('sync.removeZone.cancel'))))
+                    : null),
+                h('div', { className: 'dsh-lanm-btn-row' },
+                  h('button', {
+                    type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-highlight', disabled: pauseDisabled,
+                    onClick: () => runAction(`syncPause:${rel.syncId}`, () => api.setSyncPaused(rel.syncId, !rel.paused), rel.paused ? 'notice.syncResumed' : 'notice.syncPaused'),
+                  }, busy === `syncPause:${rel.syncId}` ? t('actions.working') : (rel.paused ? t('sync.resume') : t('sync.pause'))),
+                  removeConfirmSyncId === rel.syncId
+                    ? null
+                    : h('button', {
+                        type: 'button', className: 'dsh-lanm-btn dsh-lanm-btn-danger', disabled: removeDisabled,
+                        onClick: () => setRemoveConfirmSyncId(rel.syncId),
+                      }, t('sync.remove')))))
+          })()
+
+          const generalActionError = actionError && !String(actionError.action || '').startsWith('cutover')
+            ? actionError
+            : null
+          return h('div', { className: 'dsh-lanm-root', ref: rootRef }, style,
             h('div', { className: 'dsh-lanm-header' },
               h('div', { className: 'dsh-lanm-title-block' },
                 h('div', { className: 'dsh-lanm-title-row' },
                   h('h1', { className: 'dsh-lanm-title' }, t('title')),
+                  data.pluginVersion ? h('span', { className: 'dsh-lanm-plugin-version' }, `v${data.pluginVersion}`) : null,
                   h(Badge, { tone: 'brand' }, t('phaseBadge')),
                   h(Badge, { tone: localFlow.role === 'sender' ? 'brand' : 'success' }, `${t('flow.roleLabel')} · ${localFlowRoleLabel}`)),
                 h('p', { className: 'dsh-lanm-subtitle' }, t('subtitle')))),
+            quiesce && quiesce.active && !syncActive ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn dsh-lanm-quiesce-notice', role: 'status' },
+              h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
+              h('div', { className: 'dsh-lanm-alert-body' },
+                h('strong', null, t('jobs.quiesceTitle')),
+                h('div', null, t('jobs.quiesceNote')))) : null,
             h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-info dsh-lanm-session-notice', role: 'note' },
               h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'refresh', size: 17 })),
               h('div', { className: 'dsh-lanm-alert-body' },
                 h('strong', null, t('sessionNotice.title')),
-                h('span', null, t('sessionNotice.body')))),
+                h('span', null, t('sessionNotice.body')),
+                h('p', { className: 'dsh-lanm-session-feature' }, t('sessionNotice.feature')))),
             topFlowSection,
+            syncSection,
             h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-info dsh-lanm-readonly', role: 'note' },
               h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
               h('div', { className: 'dsh-lanm-alert-body' },
                 h('strong', null, t('readOnlyTitle')),
                 h('span', null, t('readOnlyBody')))),
-            actionError || loadError ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' },
+            generalActionError || loadError ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-error', role: 'alert' },
               h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
               h('div', { className: 'dsh-lanm-alert-body' },
                 h('strong', null, t('errorTitle')),
-                h('div', null, errorText(actionError || loadError)))) : null,
+                h('div', null, errorText(generalActionError || loadError)))) : null,
             notice ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-success', role: 'status' },
               h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
               h('div', { className: 'dsh-lanm-alert-body' }, t(notice))) : null,
-            quiesce && quiesce.active ? h('div', { className: 'dsh-lanm-alert dsh-lanm-alert-warn', role: 'status' },
-              h('span', { className: 'dsh-lanm-alert-icon' }, h(Icon, { name: 'lock', size: 17 })),
-              h('div', { className: 'dsh-lanm-alert-body' },
-                h('strong', null, t('jobs.quiesceTitle')),
-                h('div', null, t('jobs.quiesceNote')))) : null,
             h('div', { className: 'dsh-lanm-grid' }, localCard, discoveryCard),
             pairRequestsSection,
             inventorySection,
