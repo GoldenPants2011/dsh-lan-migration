@@ -1613,6 +1613,99 @@ window.__ModuleLoader__.load({
         entry.retryAt = 0
       }
 
+      function readEndedTurns(entries) {
+        const ended = new Set()
+        for (const item of entries || []) {
+          if (!item || item.type !== 'event' || !item.event) continue
+          const event = item.event
+          if (event.type === 'turn/end' && Number.isSafeInteger(event.data && event.data.turn)) {
+            ended.add(event.data.turn)
+          }
+        }
+        return ended
+      }
+
+      /**
+       * Watch one synced target Session for declarations appended after its Turn already ended.
+       * DSH 0.4.1-alpha.1's TurnTailNodeView and AssistantNodeView do not subscribe to the
+       * deliverables turn data. A declaration appended after turn/end therefore updates the
+       * data without rerendering the built-in card or closing-prose file mentions. Recording
+       * the ended turns lets the helper force one per-Session Conversation rebuild only for
+       * that late ordering; normal presented events before turn/end do nothing extra.
+       */
+      function observeTargetDeliverables(entry, window) {
+        if (!window) return
+        if (entry.deliverableRevision === null) {
+          entry.deliverableEndedTurns = readEndedTurns(window.entries)
+          entry.deliverableRevision = window.revision
+          return
+        }
+        if (entry.deliverableRevision === window.revision) return
+        const change = window.change
+        if (!change || entry.deliverableRevision !== window.revision - 1) {
+          // The subscription normally sees every synchronous publication. If a
+          // revision was coalesced or missed, inspect the loaded window once
+          // instead of losing a late declaration.
+          const ended = new Set()
+          let late = false
+          for (const item of window.entries || []) {
+            if (!item || item.type !== 'event' || !item.event) continue
+            const event = item.event
+            if (event.type === 'turn/end' && Number.isSafeInteger(event.data && event.data.turn)) {
+              ended.add(event.data.turn)
+            } else if (event.type === 'deliverables/presented') {
+              const turn = event.data && event.data.turn
+              if (Number.isSafeInteger(turn) && ended.has(turn)) late = true
+            }
+          }
+          entry.deliverableEndedTurns = ended
+          entry.deliverableRevision = window.revision
+          if (late) entry.deliverableRefreshPending = true
+          return
+        }
+        if (change.kind === 'replace') {
+          // DSH rebuilt the loaded nodes from this window; no late refresh is
+          // required for the elements it just replaced.
+          entry.deliverableEndedTurns = readEndedTurns(change.entries)
+          entry.deliverableRefreshPending = false
+          entry.deliverableRevision = window.revision
+          return
+        }
+        if (change.kind === 'append' || change.kind === 'prepend') {
+          for (const item of change.entries || []) {
+            if (!item || item.type !== 'event' || !item.event) continue
+            const event = item.event
+            if (event.type === 'turn/end' && Number.isSafeInteger(event.data && event.data.turn)) {
+              entry.deliverableEndedTurns.add(event.data.turn)
+              continue
+            }
+            if (change.kind === 'append' && event.type === 'deliverables/presented') {
+              const turn = event.data && event.data.turn
+              if (Number.isSafeInteger(turn) && entry.deliverableEndedTurns.has(turn)) {
+                entry.deliverableRefreshPending = true
+              }
+            }
+          }
+        }
+        entry.deliverableRevision = window.revision
+      }
+
+      function refreshTargetConversation(id) {
+        try {
+          const uiConversation = ctx && (ctx.uiConversation || (typeof ctx.get === 'function' ? ctx.get('uiConversation') : undefined))
+          if (!uiConversation || typeof uiConversation.binding !== 'function') return false
+          const binding = uiConversation.binding(id)
+          // ConversationBinding does not declare rebuild(), but DSH's
+          // BoundConversation implements it for registry rebuilds. Feature-check
+          // it so a future DSH may remove the compatibility path harmlessly.
+          if (!binding || typeof binding.rebuild !== 'function') return false
+          binding.rebuild()
+          return true
+        } catch {
+          return false
+        }
+      }
+
       function conversationRetained(id) {
         if (typeof sessions.retainInfo !== 'function') return true
         try {
@@ -1640,6 +1733,10 @@ window.__ModuleLoader__.load({
         }
         let window
         try { window = entry.binding.eventSource.getSnapshot() } catch { return }
+        if (entry.deliverableRefreshPending) {
+          entry.deliverableRefreshPending = false
+          refreshTargetConversation(id)
+        }
         if (!window || window.hasMore !== true) {
           entry.lastFirstSeq = null
           entry.autoPages = 0
@@ -1766,10 +1863,19 @@ window.__ModuleLoader__.load({
             errorFirstSeq: null,
             errorAttempts: 0,
             retryAt: 0,
+            deliverableRevision: null,
+            deliverableEndedTurns: new Set(),
+            deliverableRefreshPending: false,
             unsubscribe: () => {},
           }
           try {
-            entry.unsubscribe = binding.eventSource.subscribe(() => schedule(id))
+            observeTargetDeliverables(entry, binding.eventSource.getSnapshot())
+          } catch {}
+          try {
+            entry.unsubscribe = binding.eventSource.subscribe(() => {
+              try { observeTargetDeliverables(entry, binding.eventSource.getSnapshot()) } catch {}
+              schedule(id)
+            })
           } catch {
             continue
           }

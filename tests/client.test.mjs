@@ -1305,3 +1305,95 @@ test('Client bounds automatic history paging to eight pages even when more histo
   assert.equal(loadOlderCalls, 8, 'automatic pagination stops after eight pages and leaves the rest for manual scrolling')
   assert.equal(hasMore, true)
 })
+
+test('Client rebuilds a synced target conversation only for deliverables appended after its Turn ended', async t => {
+  const source = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  let loaded = null
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    console,
+    setTimeout,
+    clearTimeout,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  const plugin = loaded.factory(() => ({}))
+  let entries = [
+    { type: 'event', event: { type: 'turn/start', seq: 0, data: { turn: 1 } } },
+    { type: 'event', event: { type: 'turn/end', seq: 1, data: { turn: 1 } } },
+  ]
+  let revision = 0
+  let change = { kind: 'replace', entries: [...entries] }
+  let notify = () => {}
+  let subscribed = false
+  const eventSource = {
+    getSnapshot() { return { entries, hasMore: false, revision, change } },
+    subscribe(listener) {
+      notify = listener
+      subscribed = true
+      return () => {
+        if (notify === listener) {
+          notify = () => {}
+          subscribed = false
+        }
+      }
+    },
+  }
+  const append = (type, data) => {
+    const event = { type, seq: entries.length, data }
+    const entry = { type: 'event', event }
+    entries = [...entries, entry]
+    revision += 1
+    change = { kind: 'append', entries: [entry] }
+    notify()
+  }
+  let rebuilds = 0
+  const binding = { eventSource }
+  const cleanups = []
+  t.after(() => { for (const cleanup of cleanups) cleanup() })
+  const state = { sync: { incoming: { workspaces: [{ targetSessionIds: ['session-synced-target'] }] } } }
+  plugin.apply({
+    locale: {
+      register() { return () => {} },
+      bind() { return key => key },
+      getLocale() { return { id: 'zh' } },
+      subscribe() { return () => {} },
+    },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    slots: { inject(name, callback) { callback() }, register() { return () => {} } },
+    connection: { rpc: { async call() { return { ok: true, value: state } } } },
+    sessions: { binding(id) { return id === 'session-synced-target' ? binding : undefined } },
+    uiConversation: {
+      binding(id) {
+        if (id !== 'session-synced-target') throw new Error(`unexpected session ${id}`)
+        return { rebuild() { rebuilds += 1 } }
+      },
+    },
+  })
+  for (let i = 0; i < 100 && !subscribed; i += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(subscribed, true, 'the synced target Session is watched')
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  // A normal declaration precedes turn/end and is part of the nodes DSH
+  // materializes at the end of the Turn: no forced rebuild is needed.
+  append('turn/start', { turn: 2 })
+  append('deliverables/presented', { turn: 2, files: [] })
+  append('turn/end', { turn: 2 })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(rebuilds, 0, 'a declaration before turn/end does not rebuild the conversation')
+
+  // A later declaration for the already-closed Turn cannot reach the built-in
+  // TurnTailNodeView/AssistantNodeView subscriptions; rebuild this Session once
+  // so its existing delivery card and closing-prose mentions read fresh data.
+  append('deliverables/presented', { turn: 2, files: [] })
+  for (let i = 0; i < 100 && rebuilds === 0; i += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(rebuilds, 1, 'a post-turn declaration forces one conversation rebuild')
+
+  notify()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(rebuilds, 1, 'a repeated publication without a new declaration does not rebuild again')
+
+  append('deliverables/presented', { turn: 2, files: [] })
+  for (let i = 0; i < 100 && rebuilds < 2; i += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(rebuilds, 2, 'each new late declaration triggers a refresh')
+})

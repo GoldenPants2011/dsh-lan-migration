@@ -1338,6 +1338,87 @@ test('continuous sync heartbeats expose peer online, paused and offline state wi
   assert.equal(target.status, 'ready')
 })
 
+test('continuous sync skips probes, freeze and snapshots while the target cannot be detected', async t => {
+  const h = await createSyncHarness(t)
+  await enrollContinuousSync(h)
+  await h.sender.sync.tick()
+  assert.equal(h.sender.getUiState().sync.outgoing.batchSeq, 1)
+  stopAutoSync(h.sender)
+
+  const originalPost = h.sender._postTarget.bind(h.sender)
+  let pingAttempts = 0
+  h.sender._postTarget = async (address, port, path, body, headers, timeoutMs) => {
+    if (path === '/v1/sync/ping') {
+      pingAttempts += 1
+      throw Object.assign(new Error('simulated target offline'), { code: 'target_unreachable' })
+    }
+    return originalPost(address, port, path, body, headers, timeoutMs)
+  }
+  let freezeCalls = 0
+  const acquire = h.senderQuiesce.acquire.bind(h.senderQuiesce)
+  h.senderQuiesce.acquire = async options => { freezeCalls += 1; return acquire(options) }
+  let snapshots = 0
+  const createSnapshot = h.sender._createSnapshot.bind(h.sender)
+  h.sender._createSnapshot = async spec => { snapshots += 1; return createSnapshot(spec) }
+
+  // Barrier path: a changed file while no Agent is running. The target must
+  // answer before the source takes the tool freeze or snapshots anything.
+  await put(h.sourceRoot, 'README.md', 'changed while target is offline\n')
+  h.sender.sync._markFileDirty()
+  await h.sender.sync.tick()
+  let outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(pingAttempts, 1, 'the source actively confirms the target before entering the freeze')
+  assert.equal(freezeCalls, 0, 'an undetected target never freezes source tools')
+  assert.equal(snapshots, 0, 'an undetected target never creates a barrier snapshot')
+  assert.equal(outgoing.batchSeq, 1)
+  assert.equal(outgoing.progress, null, 'no freeze or snapshot progress is exposed')
+  assert.equal(outgoing.peerError?.code, 'target_unreachable')
+  assert.equal(outgoing.lastError, null, 'a missing target is reported as peer state, not a failed batch')
+  assert.equal(outgoing.pendingBatch, null)
+
+  // The failed contact is fresh: another tick does not ping again or probe the
+  // source until the heartbeat retries the target.
+  await h.sender.sync.tick()
+  assert.equal(pingAttempts, 1, 'the offline target is not probed on every source tick')
+  assert.equal(freezeCalls, 0)
+  assert.equal(snapshots, 0)
+
+  // Hot-session path: another Agent is running while an inactive Session
+  // gains an event. It must also skip the session snapshot and upload.
+  h.activeAgents.push({ id: 'other-running-agent', status: 'running', whenIdle: async () => {} })
+  h.sourceSessions.get(h.sourceRootId).events.push({
+    type: 'user/message', seq: 2, time: 1007,
+    data: { role: 'user', source: { kind: 'user' }, id: 'hot-while-offline', content: [{ type: 'text', text: 'hot while offline' }] },
+  })
+  await h.sender.sync.tick()
+  outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(pingAttempts, 1)
+  assert.equal(freezeCalls, 0)
+  assert.equal(snapshots, 0, 'an undetected target never creates a session-only snapshot')
+  assert.equal(outgoing.batchSeq, 1)
+
+  // Recovery: after the periodic heartbeat authenticates the target again,
+  // both retained local changes are delivered. The session-only batch still
+  // avoids a freeze; the retained file change then takes the barrier path.
+  h.sender._postTarget = originalPost
+  h.sender.sync.outgoing.lastPeerAttemptAt = '2000-01-01T00:00:00.000Z'
+  await h.sender.sync._heartbeat()
+  assert.equal(h.sender.getUiState().sync.outgoing.peerError, null)
+  await h.sender.sync.tick()
+  outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 2, JSON.stringify({ error: outgoing.lastError, pending: outgoing.pendingBatch }))
+  assert.equal(snapshots, 1)
+  assert.equal(freezeCalls, 0, 'the hot-session batch after recovery still does not freeze tools')
+
+  h.activeAgents.length = 0
+  await h.sender.sync.tick()
+  outgoing = h.sender.getUiState().sync.outgoing
+  assert.equal(outgoing.batchSeq, 3, JSON.stringify({ error: outgoing.lastError, pending: outgoing.pendingBatch }))
+  assert.equal(snapshots, 2)
+  assert.ok(freezeCalls >= 1, 'the delayed file change takes the ordinary barrier path after recovery')
+  assert.equal(await readFile(join(h.targetRoot, 'README.md'), 'utf8'), 'changed while target is offline\n')
+})
+
 test('warm-standby backup retention removes only older sync backups and skips an in-flight apply', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-lanm-retention-prune-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -3311,6 +3392,16 @@ test('M1 repository-internal incremental sync stays on the full path when the ta
   assert.equal(h.sender.sync._gitFileIncremental(h.sender.sync.outgoing), true)
   stopAutoSync(h.sender)
   // Simulate a target that does not advertise the optional capability.
+  // The source revalidates capabilities on its pre-snapshot ping, so the
+  // target must actually answer without the capability rather than only
+  // clearing the locally cached value.
+  const originalSealAck = h.receiver.sync._sealAck.bind(h.receiver.sync)
+  h.receiver.sync._sealAck = (record, purpose, parts, payload) => {
+    if (purpose === 'sync-ping' && payload?.capabilities !== undefined) {
+      payload = { ...payload, capabilities: {} }
+    }
+    return originalSealAck(record, purpose, parts, payload)
+  }
   h.sender.sync.outgoing.peerCapabilities = {}
   await h.sender.sync._saveOutgoing()
   let pushed = null
